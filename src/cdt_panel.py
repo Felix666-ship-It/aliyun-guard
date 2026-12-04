@@ -101,7 +101,6 @@ def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=No
     Errors are per account and never abort the whole refresh.
     """
     accounts = configured_accounts(config)
-    cdt = cdt_engine.cdt_config(config)
     now = now or _now()
     report = {"updated": 0, "errors": [], "billing_errors": []}
 
@@ -235,11 +234,17 @@ def sync_domain(config, domain_entry, new_ip, client=None):
         cached = {}
     if cdt.get("cloudflare_zone"):
         cached.setdefault("zone", cdt["cloudflare_zone"])
+    target = str(new_ip or "")
+    record_type = str(domain_entry.get("record_type") or "A").upper()
+    # A/AAAA cannot hold the hostname fallback address. Fall back to a CNAME
+    # write for this domain instead of failing every round with invalid_ip.
+    if not ddns.is_valid_target(target, record_type) and ddns.is_valid_target(target, "CNAME"):
+        record_type = "CNAME"
     result = client.sync(
         str(domain_entry.get("name") or ""),
-        str(new_ip or ""),
+        target,
         zone=str(domain_entry.get("zone") or ""),
-        record_type=str(domain_entry.get("record_type") or "A"),
+        record_type=record_type,
         ttl=cdt_engine.to_int(domain_entry.get("ttl"), 1) or 1,
         proxied=cdt_engine.to_bool(domain_entry.get("proxied"), False),
         cached=cached,
@@ -252,7 +257,7 @@ def sync_domain(config, domain_entry, new_ip, client=None):
                 "record_id": result.get("record_id") or cached.get("record_id", ""),
             }
         if result.get("status") == ddns.STATUS_SYNCED:
-            domain_entry["current_ip"] = str(new_ip or "")
+            domain_entry["current_ip"] = target
             domain_entry["last_synced_at"] = _now().isoformat(timespec="seconds")
     return result
 
@@ -416,9 +421,8 @@ def replace_eip(account, config, opener=None, sleep=None, notify=None):
     if public_ip != new_ip:
         rollback("刷新后实例 IP 仍为 {}，不是新 EIP {}".format(public_ip or "空", new_ip))
 
-    account["public_ip"] = new_ip
-    account["eip_allocation_id"] = new_allocation
-
+    # Deliberately not written to the account yet: if the DNS step below fails
+    # we roll back and the stored IP must still describe the old EIP.
     dns_domains = []
     dns_error = ""
     for entry in config.get("domains") or []:
@@ -440,6 +444,10 @@ def replace_eip(account, config, opener=None, sleep=None, notify=None):
             break
     if dns_error:
         rollback(dns_error)
+
+    # DNS now points at the new EIP, so the account record can follow.
+    account["public_ip"] = new_ip
+    account["eip_allocation_id"] = new_allocation
 
     warnings = []
     package_note = ""
@@ -497,6 +505,8 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     if not isinstance(billing_cache, dict):
         billing_cache = {}
 
+    # A dry run still has to read traffic/status to build a meaningful plan;
+    # what it must not do is persist anything or touch the cloud's state.
     refresh = refresh_accounts(
         config, opener=opener, sleep=sleep, now=now, billing_cache=billing_cache
     )
@@ -578,19 +588,52 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     )
 
     alarms = []
+    # A dry run is a read-only rehearsal: it may compute alarms but must not
+    # re-arm them, push messages, or persist anything.
+    if dry_run:
+        for account in account_views:
+            body = cdt_engine.threshold_alarm(account, cdt)
+            if body:
+                alarms.append(body)
+        return {
+            "enabled": True,
+            "dry_run": True,
+            "summary": plan.get("summary", ""),
+            "refresh": refresh,
+            "plan": plan,
+            "execution": execution,
+            "alarms": alarms,
+            "groups": groups,
+        }
+
+    cdt_state = state.setdefault("cdt", {}) if isinstance(state, dict) else {}
+    if not isinstance(cdt_state, dict):
+        cdt_state = {}
+        if isinstance(state, dict):
+            state["cdt"] = cdt_state
+    alarm_armed = set(str(item) for item in (cdt_state.get("threshold_alarm_armed") or []))
     for account in account_views:
         body = cdt_engine.threshold_alarm(account, cdt)
+        key = str(account.get("id"))
+        rate = cdt_engine.usage_rate(account)
         if body:
             alarms.append(body)
-            if notify is not None and cdt.get("notify_threshold_alarm", True):
-                try:
-                    notify("threshold_alarm", "流量告警", body)
-                except Exception:
-                    pass
+            # Re-arm only after the usage falls back under the alarm line, so a
+            # crossing is reported once instead of every cycle.
+            if key not in alarm_armed:
+                alarm_armed.add(key)
+                if notify is not None and cdt.get("notify_threshold_alarm", True):
+                    try:
+                        notify("threshold_alarm", "流量告警", body)
+                    except Exception:
+                        pass
+        elif rate is not None and rate < cdt_engine.THRESHOLD_ALARM_PCT:
+            alarm_armed.discard(key)
+    if isinstance(state, dict):
+        cdt_state["threshold_alarm_armed"] = sorted(alarm_armed)
 
-    if not dry_run:
-        cdt_engine.apply_assignments_to_config(config, plan, account_views, domains, now)
-        cdt_engine.persist_plan_state(state, plan, now)
+    cdt_engine.apply_assignments_to_config(config, plan, account_views, domains, now)
+    cdt_engine.persist_plan_state(state, plan, now)
 
     return {
         "enabled": True,
@@ -604,11 +647,15 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     }
 
 
-def build_report_accounts(config):
-    """Account rows for the daily report, mirroring the panel's fields."""
+def build_report_accounts(config, evicted_ids=None):
+    """Account rows for the daily report, mirroring the panel's fields.
+
+    ``evicted_ids`` comes from the daemon state so the report can print
+    「超阈值已跳出」 for accounts currently out of the pool.
+    """
     cdt = cdt_engine.cdt_config(config)
+    evicted = {str(item) for item in (evicted_ids or [])}
     rows = []
-    evicted = set()
     for account in configured_accounts(config):
         view = account_view(account, cdt)
         rate = cdt_engine.usage_rate(view)
@@ -631,9 +678,14 @@ def build_report_accounts(config):
     return rows
 
 
-def daily_report_chunks(config, now=None):
+def daily_report_chunks(config, now=None, state=None):
     now = now or _now()
-    accounts = build_report_accounts(config)
+    evicted_ids = []
+    if isinstance(state, dict):
+        cdt_state = state.get("cdt")
+        if isinstance(cdt_state, dict):
+            evicted_ids = cdt_state.get("evicted_ids") or []
+    accounts = build_report_accounts(config, evicted_ids)
     site_name = cdt_engine.cdt_config(config).get("site_name") or "AliCloud"
     return notify_templates.build_daily_report(
         accounts, now.strftime("%Y-%m-%d"), site_name

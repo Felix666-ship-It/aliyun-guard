@@ -48,6 +48,21 @@ def _require_text(data, name, current="", label=None):
     return value
 
 
+def _resolve_index(index, rows, label):
+    """Validate an edit index. ``None`` means create; anything else must
+    address an existing row, so a negative index cannot silently hit the
+    last entry and overwrite it."""
+    if index is None:
+        return None
+    try:
+        value = int(index)
+    except (TypeError, ValueError):
+        raise CdtActionError("{}序号无效".format(label))
+    if value < 0 or value >= len(rows):
+        raise CdtActionError("{}序号无效: {}".format(label, index), 404)
+    return value
+
+
 def _keep_secret(data, name, current=""):
     value = str(data.get(name, "") or "").strip()
     return value or str(current or "").strip()
@@ -341,7 +356,8 @@ def save_account(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         accounts = config.setdefault("accounts", [])
-        existing = accounts[index] if index is not None and 0 <= index < len(accounts) else None
+        index = _resolve_index(index, accounts, "账号")
+        existing = accounts[index] if index is not None else None
         candidate = dict(existing or {})
         candidate["name"] = _require_text(data, "name", candidate.get("name", ""), "名称")
         candidate["region"] = _require_text(data, "region", candidate.get("region", ""), "地域")
@@ -452,7 +468,8 @@ def save_group(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         groups = config.setdefault("groups", [])
-        existing = groups[index] if index is not None and 0 <= index < len(groups) else None
+        index = _resolve_index(index, groups, "分组")
+        existing = groups[index] if index is not None else None
         candidate = dict(existing or {})
         name = _require_text(data, "name", candidate.get("name", ""), "分组名称")
         for other_index, other in enumerate(groups):
@@ -556,7 +573,8 @@ def save_domain(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         domains = config.setdefault("domains", [])
-        existing = domains[index] if index is not None and 0 <= index < len(domains) else None
+        index = _resolve_index(index, domains, "域名")
+        existing = domains[index] if index is not None else None
         candidate = dict(existing or {})
         name = _require_text(data, "name", candidate.get("name", ""), "域名").lower()
         if any(char.isspace() for char in name):
@@ -611,38 +629,69 @@ def delete_domain(guard, index):
 
 def assign_domain(guard, index, account_id):
     """Manually point a domain at one account (or release it)."""
-    with guard.config_lock():
-        config = guard.load_config()
-        domains = config.get("domains") or []
-        if index < 0 or index >= len(domains):
-            raise CdtActionError("域名不存在", 404)
-        entry = domains[index]
-        target = None
-        for account in config.get("accounts") or []:
-            if account_id and str(account.get("id")) == str(account_id):
-                target = account
-                break
-        entry["current_account_id"] = str(target.get("id")) if target else None
-        entry["fallback_active"] = False
-        if target and target.get("public_ip"):
-            entry["current_ip"] = str(target["public_ip"])
-        _save(guard, config)
-    if target is None:
-        return {"domain": entry.get("name"), "account": None}
-    try:
-        client = cdt_panel.ddns_client(config)
-        result = cdt_panel.sync_domain(config, entry, str(target.get("public_ip") or ""), client=client)
-    except cdt_panel.CdtPanelError as exc:
-        raise CdtActionError(str(exc), 409)
-    with guard.config_lock():
-        current = guard.load_config()
-        current["domains"] = config.get("domains", current.get("domains", []))
-        _save(guard, current)
-    return {"domain": entry.get("name"), "account": target.get("name"), "ddns": result}
+    with _exclusive(guard, "域名指定"):
+        with guard.config_lock():
+            config = guard.load_config()
+            domains = config.get("domains") or []
+            index = _resolve_index(index, domains, "域名")
+            entry = domains[index]
+            target = None
+            for account in config.get("accounts") or []:
+                if account_id and str(account.get("id")) == str(account_id):
+                    target = account
+                    break
+            entry["current_account_id"] = str(target.get("id")) if target else None
+            entry["fallback_active"] = False
+            if target and target.get("public_ip"):
+                entry["current_ip"] = str(target["public_ip"])
+            _save(guard, config)
+        if target is None:
+            return {"domain": entry.get("name"), "account": None}
+        try:
+            client = cdt_panel.ddns_client(config)
+            result = cdt_panel.sync_domain(
+                config, entry, str(target.get("public_ip") or ""), client=client
+            )
+        except cdt_panel.CdtPanelError as exc:
+            raise CdtActionError(str(exc), 409)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["domains"] = config.get("domains", current.get("domains", []))
+            _save(guard, current)
+        return {"domain": entry.get("name"), "account": target.get("name"), "ddns": result}
+
+
+def _exclusive(guard, label):
+    """Take the scheduler's cycle lock so manual operations cannot race a
+    running round and overwrite config.json with stale account/domain data."""
+    return _Exclusive(guard, label)
+
+
+class _Exclusive:
+    def __init__(self, guard, label):
+        self.guard = guard
+        self.label = label
+        self.context = None
+
+    def __enter__(self):
+        self.context = self.guard.cycle_lock()
+        locked = self.context.__enter__()
+        if not locked:
+            self.context.__exit__(None, None, None)
+            raise CdtActionError("{} 正在执行调度，请稍后重试".format(self.label), 409)
+        return self
+
+    def __exit__(self, *args):
+        return self.context.__exit__(*args)
 
 
 def sync_domains(guard):
     """Force one Cloudflare sync round for every enabled domain."""
+    with _exclusive(guard, "DNS 同步"):
+        return _sync_domains_locked(guard)
+
+
+def _sync_domains_locked(guard):
     config = guard.load_config()
     accounts = cdt_panel.configured_accounts(config)
     views = cdt_engine.build_domain_views(config)
@@ -691,7 +740,7 @@ def run_round(guard, dry_run=False):
         if not locked:
             raise CdtActionError("检测任务正在运行，请稍后", 409)
         try:
-            result = guard.run_cdt_round(dry_run=dry_run)
+            result = guard.run_cdt_round(dry_run=dry_run, force=True)
         except Exception as exc:
             raise CdtActionError(guard.compact_error(exc), 502)
     if result is None:
@@ -700,18 +749,19 @@ def run_round(guard, dry_run=False):
 
 
 def refresh_accounts(guard):
-    config = guard.load_config()
-    state = guard.load_state()
-    cache = (state.get("cdt") or {}).get("billing")
-    if not isinstance(cache, dict):
-        cache = {}
-    report = cdt_panel.refresh_accounts(config, billing_cache=cache)
-    state.setdefault("cdt", {})["billing"] = cache
-    guard.save_state(state)
-    with guard.config_lock():
-        current = guard.load_config()
-        current["accounts"] = config.get("accounts", current.get("accounts", []))
-        _save(guard, current)
+    with _exclusive(guard, "账号刷新"):
+        config = guard.load_config()
+        state = guard.load_state()
+        cache = (state.get("cdt") or {}).get("billing")
+        if not isinstance(cache, dict):
+            cache = {}
+        report = cdt_panel.refresh_accounts(config, billing_cache=cache)
+        state.setdefault("cdt", {})["billing"] = cache
+        guard.save_state(state)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            _save(guard, current)
     return report
 
 
@@ -752,7 +802,7 @@ def probe_account(guard, index):
 
 def send_daily_report(guard):
     config = guard.load_config()
-    chunks = cdt_panel.daily_report_chunks(config)
+    chunks = cdt_panel.daily_report_chunks(config, state=guard.load_state())
     if not chunks:
         raise CdtActionError("没有可发送的日报内容", 409)
     telegram = config.get("telegram", {})

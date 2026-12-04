@@ -1089,7 +1089,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if parts == ["api", "cdt", "report", "preview"]:
                 config = self.server.guard.load_config()
                 try:
-                    chunks = self.server.guard.cdt_panel.daily_report_chunks(config)
+                    chunks = self.server.guard.cdt_panel.daily_report_chunks(
+                        config, state=self.server.guard.load_state()
+                    )
                 except Exception as exc:
                     raise cdt_actions.CdtActionError(
                         self.server.guard.compact_error(exc), 502

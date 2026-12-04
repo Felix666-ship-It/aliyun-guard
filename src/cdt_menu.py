@@ -347,14 +347,14 @@ def cdt_menu(guard_module):
                     if not locked:
                         _say("检测任务正在运行，请稍后。")
                     else:
-                        result = guard.run_cdt_round()
+                        result = guard.run_cdt_round(force=True)
                         _say(result["summary"] if result else "CDT 调度未启用。")
             elif raw == "13":
                 with guard.cycle_lock() as locked:
                     if not locked:
                         _say("检测任务正在运行，请稍后。")
                     else:
-                        result = guard.run_cdt_round(dry_run=True)
+                        result = guard.run_cdt_round(dry_run=True, force=True)
                         if not result:
                             _say("CDT 调度未启用。")
                         else:

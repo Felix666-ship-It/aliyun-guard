@@ -2648,14 +2648,21 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
             "cycle_error" if error_count else "cycle_ok",
             "{} 个错误".format(error_count) if error_count else "检测完成",
         )
-    if not no_notify:
-        try:
-            run_cdt_round(config, started_at=started_at, dry_run=dry_run, notify_events=True)
-        except Exception as exc:
-            LOGGER.error(
-                "CDT 流量调度本轮失败: %s",
-                compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
-            )
+    # ``no_notify`` only suppresses outbound messages; the scheduling round
+    # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
+    # silently skip every DNS/switch decision.
+    try:
+        run_cdt_round(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=not no_notify,
+        )
+    except Exception as exc:
+        LOGGER.error(
+            "CDT 流量调度本轮失败: %s",
+            compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
+        )
     return 1 if error_count else 0
 
 
@@ -2692,7 +2699,32 @@ def cdt_event_notifier(config):
     return notify
 
 
-def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True):
+def cdt_interval_due(config, state, now=None, force=False):
+    """Respect ``check_interval_minutes`` for the scheduling round.
+
+    The scheduler ticks on the instance interval (often 60s), while the flow
+    layer may only want to re-read accounts every N minutes. Manual runs pass
+    ``force=True``.
+    """
+    if force:
+        return True
+    cdt = cdt_engine.cdt_config(config)
+    minutes = max(1, int(cdt.get("check_interval_minutes") or 5))
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    last = str(cdt_state.get("last_refresh_at") or "")
+    if not last:
+        return True
+    try:
+        previous = dt.datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True
+    now = now or dt.datetime.now().astimezone()
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=now.tzinfo)
+    return (now - previous).total_seconds() >= minutes * 60
+
+
+def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
     """Refresh accounts, reconcile groups, execute actions, sync DDNS."""
     config = config or load_config()
     cdt = cdt_engine.cdt_config(config)
@@ -2700,20 +2732,26 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
         return None
     state = load_state()
     now = started_at or dt.datetime.now().astimezone()
+    if not cdt_interval_due(config, state, now, force=force):
+        return None
     notify = cdt_event_notifier(config) if notify_events else None
     result = cdt_panel.run_round(config, state, now=now, notify=notify, dry_run=dry_run)
-    with config_lock():
-        current = load_config()
-        current["accounts"] = config.get("accounts", current.get("accounts", []))
-        current["groups"] = config.get("groups", current.get("groups", []))
-        current["domains"] = config.get("domains", current.get("domains", []))
-        if result and isinstance(result.get("plan"), dict):
+    if not dry_run:
+        with config_lock():
+            current = load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            current["groups"] = config.get("groups", current.get("groups", []))
+            current["domains"] = config.get("domains", current.get("domains", []))
             current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
-        atomic_write_json(CONFIG_FILE, current, mode=0o600)
-    save_state(state)
+            atomic_write_json(CONFIG_FILE, current, mode=0o600)
+        save_state(state)
     if result and result.get("summary"):
-        LOGGER.info("CDT 调度: %s", result["summary"])
-    if result and result.get("execution") and notify_events:
+        LOGGER.info("CDT 调度%s: %s", "演练" if dry_run else "", result["summary"])
+    if result and result.get("execution") and (dry_run or notify_events):
+        if dry_run:
+            planned = (result.get("plan") or {}).get("actions") or []
+            if planned:
+                LOGGER.info("CDT 演练计划 %s 条动作", len(planned))
         failed = result["execution"].get("failed") or []
         if failed:
             LOGGER.warning("CDT 调度有 %s 个动作失败", len(failed))
@@ -2744,7 +2782,7 @@ def send_daily_report_if_due(config=None, now=None):
     if now.hour * 60 + now.minute < hour * 60 + minute:
         return None
     try:
-        chunks = cdt_panel.daily_report_chunks(config, now=now)
+        chunks = cdt_panel.daily_report_chunks(config, now=now, state=state)
     except Exception as exc:
         LOGGER.error("CDT 日报生成失败: %s", compact_error(exc))
         return None

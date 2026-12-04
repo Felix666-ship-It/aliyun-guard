@@ -4,6 +4,7 @@
 
 import ipaddress
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +33,22 @@ def is_valid_ip(value):
         return True
     except ValueError:
         return False
+
+
+def is_valid_target(value, record_type="A"):
+    """A/AAAA need a literal address; CNAME takes a hostname.
+
+    ``fallback_address`` is allowed to be a hostname, so a group whose record
+    type is A would otherwise fail forever with ``invalid_ip`` whenever it
+    fell back.
+    """
+    record_type = str(record_type or "A").upper()
+    if record_type == "CNAME":
+        text = str(value or "").strip().rstrip(".")
+        return bool(text) and bool(
+            re.match(r"^[A-Za-z0-9]([A-Za-z0-9\-.]*[A-Za-z0-9])?$", text)
+        )
+    return is_valid_ip(value)
 
 
 def derive_zone(domain):
@@ -130,9 +147,13 @@ class CloudflareClient:
         return record
 
     def sync(self, domain, new_ip, zone="", record_type="A", ttl=1, proxied=False, cached=None):
-        if not is_valid_ip(new_ip):
-            return {"status": STATUS_INVALID_IP, "ip": new_ip, "detail": "IP 无效，跳过"}
         record_type = str(record_type or "A").upper()
+        if not is_valid_target(new_ip, record_type):
+            return {
+                "status": STATUS_INVALID_IP,
+                "ip": new_ip,
+                "detail": "{} 记录不接受该值 {}".format(record_type, new_ip),
+            }
         ttl = int(ttl or 1) or 1
         try:
             return self._sync_once(domain, new_ip, zone, record_type, ttl, proxied, cached)

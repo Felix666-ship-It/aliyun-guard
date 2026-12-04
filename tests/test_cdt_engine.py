@@ -454,7 +454,26 @@ class StateTests(unittest.TestCase):
         flags = engine.state_flags(state)
         self.assertEqual(flags["previously_evicted"], ["a"])
         self.assertEqual(flags["fixed_done_by_group"]["g"], "2026-07-16")
-        self.assertEqual(flags["switch_by_group"]["g"], "2026-07-16T12:00:00+00:00")
+        # State stores ISO strings, but readers must get real datetimes so
+        # interval arithmetic works on the next round.
+        self.assertEqual(flags["switch_by_group"]["g"], utc(12, 0))
+        self.assertEqual(flags["interval_anchor_by_group"]["g"], utc(10, 0))
+        self.assertIsInstance(flags["switch_by_group"]["g"], dt.datetime)
+
+    def test_state_flags_tolerates_garbage(self):
+        state = {
+            "cdt": {
+                "switch_by_group": {"g": "not-a-date"},
+                "interval_anchor_by_group": {"g": ""},
+                "fixed_done_by_group": {"g": None},
+                "evicted_ids": ["a"],
+            }
+        }
+        flags = engine.state_flags(state)
+        self.assertEqual(flags["switch_by_group"], {})
+        self.assertEqual(flags["interval_anchor_by_group"], {})
+        self.assertEqual(flags["fixed_done_by_group"], {})
+        self.assertEqual(flags["previously_evicted"], ["a"])
 
 
 class TemplateTests(unittest.TestCase):

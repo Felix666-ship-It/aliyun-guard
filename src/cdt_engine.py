@@ -688,9 +688,18 @@ def _record_skip(plan, account, reason):
     plan["keepalive_skipped"].append({"account_id": account.get("id"), "reason": reason})
 
 
+def _already_queued_stop(plan, account_id):
+    key = str(account_id)
+    return any(
+        action["kind"] == ACTION_STOP and str(action.get("account_id")) == key
+        for action in plan["actions"]
+    )
+
+
 def _maybe_stop_evicted(plan, account, cfg, stopped_ids, domain, now):
     key = str(account.get("id"))
-    if key in stopped_ids:
+    if key in stopped_ids or _already_queued_stop(plan, key):
+        stopped_ids.add(key)
         return
     action = eff_exclusion_now(account, cfg, now)
     if action == "none":
@@ -744,6 +753,7 @@ def plan_single(
     previously_evicted,
     group_name,
     force_dynamic=False,
+    shared_stopped=None,
 ):
     fixed_done_dates = fixed_done_dates or set()
     previously_evicted = previously_evicted or set()
@@ -781,6 +791,12 @@ def plan_single(
     dynamic_enabled = mode == "dynamic"
     tmode = normalize_time_switch_mode(cfg.get("time_switch_mode")) or "auto"
 
+    # An explicit fixed time wins; otherwise "auto" must still switch, so it
+    # degrades to interval switching. Without this, selecting 定时轮巡 with no
+    # fixed time configured would silently never switch anything.
+    if time_enabled and tmode == "auto" and not cfg.get("fixed_switch_time"):
+        tmode = "interval"
+
     fixed_due = False
     if time_enabled and tmode in ("auto", "fixed_time") and cfg.get("fixed_switch_time"):
         hour, minute = parse_hhmm(cfg["fixed_switch_time"])
@@ -804,24 +820,29 @@ def plan_single(
             plan["interval_anchor_by_group"][group_name] = anchor
 
     if grouped:
+        # One group is one pool: every enabled domain in the group points at
+        # the same best instance. Skipping the extra domains would leave them
+        # on a stale IP forever (their ip_changed resync never runs).
         assignments = {}
         enabled = _sorted_domains(domains)
-        if enabled and pool:
-            assignments[enabled[0]["id"]] = str(pool[0].get("id"))
+        if pool:
+            best = str(pool[0].get("id"))
+            for domain in enabled:
+                assignments[domain["id"]] = best
     else:
         assignments = assign_domains(domains, accounts, cfg, now, evicted)
 
     fixed_triggered = False
     interval_triggered = False
     dynamic_triggered = False
-    stopped_ids = set()
+    # ``shared_stopped`` lets the group passes agree on which accounts were
+    # already queued for a stop, so one round never stops an instance twice.
+    stopped_ids = shared_stopped if shared_stopped is not None else set()
     started_ids = set()
 
     for domain in _sorted_domains(domains):
         target_id = assignments.get(domain["id"])
         has_target = target_id is not None
-        if grouped and pool and not has_target:
-            continue
         current = None
         if domain.get("current_account_id"):
             current = by_id.get(str(domain["current_account_id"]))
@@ -1206,7 +1227,13 @@ def plan_single(
 
 def _threshold_apply_all(plan, accounts, cfg, previously_evicted, now):
     """Group-mode pass: apply exclusions for accounts evicted in any group."""
-    stopped_ids = set()
+    # Accounts already queued for a stop by a group pass must not be stopped
+    # again here, otherwise one round sends several StopInstance calls.
+    stopped_ids = {
+        str(action.get("account_id"))
+        for action in plan["actions"]
+        if action["kind"] == ACTION_STOP and action.get("account_id")
+    }
     for account in accounts:
         key = str(account.get("id"))
         if key not in [str(item) for item in plan["evicted_ids"]]:
@@ -1265,6 +1292,39 @@ def plan_reconcile(accounts, domains, cfg, now, groups=None, flags=None, force_d
     ordered_ids = sorted(by_group)
     merged = new_plan()
     merged["group_ids"] = ordered_ids
+    shared_stopped = set()
+
+    # Domains and accounts without a group are not part of any pool. They must
+    # still get a defined outcome, otherwise their DNS record silently keeps
+    # pointing at a stale IP forever.
+    orphan_domains = [
+        d for d in domains if not str(d.get("group_id") or "").strip()
+    ]
+    for domain in orphan_domains:
+        if not domain.get("enabled"):
+            continue
+        merged["fallback_domain_ids"].append(domain["id"])
+        if not domain.get("fallback_active"):
+            merged["actions"].append(
+                _action(
+                    ACTION_DNS_FALLBACK,
+                    domain_id=domain["id"],
+                    target_ip=cfg["fallback_address"],
+                    reason="ungrouped",
+                    detail="{} 未加入分组，切备用地址 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
+            merged["notifications"].append(
+                _notify(
+                    "fallback",
+                    "未分组域名已切备用",
+                    "{} 未加入任何分组，已指向 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
     for group_id in ordered_ids:
         group = by_group[group_id]
         gcfg = group_config(group, cfg)
@@ -1301,11 +1361,15 @@ def plan_reconcile(accounts, domains, cfg, now, groups=None, flags=None, force_d
             previously_evicted,
             group["name"],
             force_dynamic,
+            shared_stopped,
         )
         merged["assignments"].update(sub["assignments"])
         merged["actions"].extend(sub["actions"])
         merged["notifications"].extend(sub["notifications"])
         merged["evicted_ids"].extend(sub["evicted_ids"])
+        # An account can belong to several groups; keep the list unique so the
+        # summary count and per-account handling stay accurate.
+        merged["evicted_ids"] = list(dict.fromkeys(merged["evicted_ids"]))
         merged["fallback_domain_ids"].extend(sub["fallback_domain_ids"])
         merged["keepalive_skipped"].extend(sub["keepalive_skipped"])
         merged["fixed_done_by_group"].update(sub["fixed_done_by_group"])
@@ -1458,15 +1522,45 @@ def apply_assignments_to_config(config, plan, accounts, domains, now=None):
     return config
 
 
+def _parse_anchor(value):
+    """State round-trips datetimes as ISO strings; turn them back into aware
+    datetimes so interval arithmetic does not blow up on the second round."""
+    if isinstance(value, dt.datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+    return parsed
+
+
 def state_flags(state):
     """Extract reconciliation flags from persisted daemon state."""
     cdt = state.get("cdt") if isinstance(state, dict) else None
     if not isinstance(cdt, dict):
         return {}
+    anchors = {}
+    for name, value in (cdt.get("interval_anchor_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            anchors[str(name)] = parsed
+    switches = {}
+    for name, value in (cdt.get("switch_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            switches[str(name)] = parsed
+    fixed = {}
+    for name, value in (cdt.get("fixed_done_by_group") or {}).items():
+        if isinstance(value, str) and value.strip():
+            fixed[str(name)] = value.strip()
     return {
-        "fixed_done_by_group": cdt.get("fixed_done_by_group") or {},
-        "switch_by_group": cdt.get("switch_by_group") or {},
-        "interval_anchor_by_group": cdt.get("interval_anchor_by_group") or {},
+        "fixed_done_by_group": fixed,
+        "switch_by_group": switches,
+        "interval_anchor_by_group": anchors,
         "previously_evicted": cdt.get("evicted_ids") or [],
     }
 

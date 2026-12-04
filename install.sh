@@ -4787,9 +4787,18 @@ def _record_skip(plan, account, reason):
     plan["keepalive_skipped"].append({"account_id": account.get("id"), "reason": reason})
 
 
+def _already_queued_stop(plan, account_id):
+    key = str(account_id)
+    return any(
+        action["kind"] == ACTION_STOP and str(action.get("account_id")) == key
+        for action in plan["actions"]
+    )
+
+
 def _maybe_stop_evicted(plan, account, cfg, stopped_ids, domain, now):
     key = str(account.get("id"))
-    if key in stopped_ids:
+    if key in stopped_ids or _already_queued_stop(plan, key):
+        stopped_ids.add(key)
         return
     action = eff_exclusion_now(account, cfg, now)
     if action == "none":
@@ -4843,6 +4852,7 @@ def plan_single(
     previously_evicted,
     group_name,
     force_dynamic=False,
+    shared_stopped=None,
 ):
     fixed_done_dates = fixed_done_dates or set()
     previously_evicted = previously_evicted or set()
@@ -4880,6 +4890,12 @@ def plan_single(
     dynamic_enabled = mode == "dynamic"
     tmode = normalize_time_switch_mode(cfg.get("time_switch_mode")) or "auto"
 
+    # An explicit fixed time wins; otherwise "auto" must still switch, so it
+    # degrades to interval switching. Without this, selecting 定时轮巡 with no
+    # fixed time configured would silently never switch anything.
+    if time_enabled and tmode == "auto" and not cfg.get("fixed_switch_time"):
+        tmode = "interval"
+
     fixed_due = False
     if time_enabled and tmode in ("auto", "fixed_time") and cfg.get("fixed_switch_time"):
         hour, minute = parse_hhmm(cfg["fixed_switch_time"])
@@ -4903,24 +4919,29 @@ def plan_single(
             plan["interval_anchor_by_group"][group_name] = anchor
 
     if grouped:
+        # One group is one pool: every enabled domain in the group points at
+        # the same best instance. Skipping the extra domains would leave them
+        # on a stale IP forever (their ip_changed resync never runs).
         assignments = {}
         enabled = _sorted_domains(domains)
-        if enabled and pool:
-            assignments[enabled[0]["id"]] = str(pool[0].get("id"))
+        if pool:
+            best = str(pool[0].get("id"))
+            for domain in enabled:
+                assignments[domain["id"]] = best
     else:
         assignments = assign_domains(domains, accounts, cfg, now, evicted)
 
     fixed_triggered = False
     interval_triggered = False
     dynamic_triggered = False
-    stopped_ids = set()
+    # ``shared_stopped`` lets the group passes agree on which accounts were
+    # already queued for a stop, so one round never stops an instance twice.
+    stopped_ids = shared_stopped if shared_stopped is not None else set()
     started_ids = set()
 
     for domain in _sorted_domains(domains):
         target_id = assignments.get(domain["id"])
         has_target = target_id is not None
-        if grouped and pool and not has_target:
-            continue
         current = None
         if domain.get("current_account_id"):
             current = by_id.get(str(domain["current_account_id"]))
@@ -5305,7 +5326,13 @@ def plan_single(
 
 def _threshold_apply_all(plan, accounts, cfg, previously_evicted, now):
     """Group-mode pass: apply exclusions for accounts evicted in any group."""
-    stopped_ids = set()
+    # Accounts already queued for a stop by a group pass must not be stopped
+    # again here, otherwise one round sends several StopInstance calls.
+    stopped_ids = {
+        str(action.get("account_id"))
+        for action in plan["actions"]
+        if action["kind"] == ACTION_STOP and action.get("account_id")
+    }
     for account in accounts:
         key = str(account.get("id"))
         if key not in [str(item) for item in plan["evicted_ids"]]:
@@ -5364,6 +5391,39 @@ def plan_reconcile(accounts, domains, cfg, now, groups=None, flags=None, force_d
     ordered_ids = sorted(by_group)
     merged = new_plan()
     merged["group_ids"] = ordered_ids
+    shared_stopped = set()
+
+    # Domains and accounts without a group are not part of any pool. They must
+    # still get a defined outcome, otherwise their DNS record silently keeps
+    # pointing at a stale IP forever.
+    orphan_domains = [
+        d for d in domains if not str(d.get("group_id") or "").strip()
+    ]
+    for domain in orphan_domains:
+        if not domain.get("enabled"):
+            continue
+        merged["fallback_domain_ids"].append(domain["id"])
+        if not domain.get("fallback_active"):
+            merged["actions"].append(
+                _action(
+                    ACTION_DNS_FALLBACK,
+                    domain_id=domain["id"],
+                    target_ip=cfg["fallback_address"],
+                    reason="ungrouped",
+                    detail="{} 未加入分组，切备用地址 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
+            merged["notifications"].append(
+                _notify(
+                    "fallback",
+                    "未分组域名已切备用",
+                    "{} 未加入任何分组，已指向 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
     for group_id in ordered_ids:
         group = by_group[group_id]
         gcfg = group_config(group, cfg)
@@ -5400,11 +5460,15 @@ def plan_reconcile(accounts, domains, cfg, now, groups=None, flags=None, force_d
             previously_evicted,
             group["name"],
             force_dynamic,
+            shared_stopped,
         )
         merged["assignments"].update(sub["assignments"])
         merged["actions"].extend(sub["actions"])
         merged["notifications"].extend(sub["notifications"])
         merged["evicted_ids"].extend(sub["evicted_ids"])
+        # An account can belong to several groups; keep the list unique so the
+        # summary count and per-account handling stay accurate.
+        merged["evicted_ids"] = list(dict.fromkeys(merged["evicted_ids"]))
         merged["fallback_domain_ids"].extend(sub["fallback_domain_ids"])
         merged["keepalive_skipped"].extend(sub["keepalive_skipped"])
         merged["fixed_done_by_group"].update(sub["fixed_done_by_group"])
@@ -5557,15 +5621,45 @@ def apply_assignments_to_config(config, plan, accounts, domains, now=None):
     return config
 
 
+def _parse_anchor(value):
+    """State round-trips datetimes as ISO strings; turn them back into aware
+    datetimes so interval arithmetic does not blow up on the second round."""
+    if isinstance(value, dt.datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+    return parsed
+
+
 def state_flags(state):
     """Extract reconciliation flags from persisted daemon state."""
     cdt = state.get("cdt") if isinstance(state, dict) else None
     if not isinstance(cdt, dict):
         return {}
+    anchors = {}
+    for name, value in (cdt.get("interval_anchor_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            anchors[str(name)] = parsed
+    switches = {}
+    for name, value in (cdt.get("switch_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            switches[str(name)] = parsed
+    fixed = {}
+    for name, value in (cdt.get("fixed_done_by_group") or {}).items():
+        if isinstance(value, str) and value.strip():
+            fixed[str(name)] = value.strip()
     return {
-        "fixed_done_by_group": cdt.get("fixed_done_by_group") or {},
-        "switch_by_group": cdt.get("switch_by_group") or {},
-        "interval_anchor_by_group": cdt.get("interval_anchor_by_group") or {},
+        "fixed_done_by_group": fixed,
+        "switch_by_group": switches,
+        "interval_anchor_by_group": anchors,
         "previously_evicted": cdt.get("evicted_ids") or [],
     }
 
@@ -5699,7 +5793,6 @@ def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=No
     Errors are per account and never abort the whole refresh.
     """
     accounts = configured_accounts(config)
-    cdt = cdt_engine.cdt_config(config)
     now = now or _now()
     report = {"updated": 0, "errors": [], "billing_errors": []}
 
@@ -5833,11 +5926,17 @@ def sync_domain(config, domain_entry, new_ip, client=None):
         cached = {}
     if cdt.get("cloudflare_zone"):
         cached.setdefault("zone", cdt["cloudflare_zone"])
+    target = str(new_ip or "")
+    record_type = str(domain_entry.get("record_type") or "A").upper()
+    # A/AAAA cannot hold the hostname fallback address. Fall back to a CNAME
+    # write for this domain instead of failing every round with invalid_ip.
+    if not ddns.is_valid_target(target, record_type) and ddns.is_valid_target(target, "CNAME"):
+        record_type = "CNAME"
     result = client.sync(
         str(domain_entry.get("name") or ""),
-        str(new_ip or ""),
+        target,
         zone=str(domain_entry.get("zone") or ""),
-        record_type=str(domain_entry.get("record_type") or "A"),
+        record_type=record_type,
         ttl=cdt_engine.to_int(domain_entry.get("ttl"), 1) or 1,
         proxied=cdt_engine.to_bool(domain_entry.get("proxied"), False),
         cached=cached,
@@ -5850,7 +5949,7 @@ def sync_domain(config, domain_entry, new_ip, client=None):
                 "record_id": result.get("record_id") or cached.get("record_id", ""),
             }
         if result.get("status") == ddns.STATUS_SYNCED:
-            domain_entry["current_ip"] = str(new_ip or "")
+            domain_entry["current_ip"] = target
             domain_entry["last_synced_at"] = _now().isoformat(timespec="seconds")
     return result
 
@@ -6014,9 +6113,8 @@ def replace_eip(account, config, opener=None, sleep=None, notify=None):
     if public_ip != new_ip:
         rollback("刷新后实例 IP 仍为 {}，不是新 EIP {}".format(public_ip or "空", new_ip))
 
-    account["public_ip"] = new_ip
-    account["eip_allocation_id"] = new_allocation
-
+    # Deliberately not written to the account yet: if the DNS step below fails
+    # we roll back and the stored IP must still describe the old EIP.
     dns_domains = []
     dns_error = ""
     for entry in config.get("domains") or []:
@@ -6038,6 +6136,10 @@ def replace_eip(account, config, opener=None, sleep=None, notify=None):
             break
     if dns_error:
         rollback(dns_error)
+
+    # DNS now points at the new EIP, so the account record can follow.
+    account["public_ip"] = new_ip
+    account["eip_allocation_id"] = new_allocation
 
     warnings = []
     package_note = ""
@@ -6095,6 +6197,8 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     if not isinstance(billing_cache, dict):
         billing_cache = {}
 
+    # A dry run still has to read traffic/status to build a meaningful plan;
+    # what it must not do is persist anything or touch the cloud's state.
     refresh = refresh_accounts(
         config, opener=opener, sleep=sleep, now=now, billing_cache=billing_cache
     )
@@ -6176,19 +6280,52 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     )
 
     alarms = []
+    # A dry run is a read-only rehearsal: it may compute alarms but must not
+    # re-arm them, push messages, or persist anything.
+    if dry_run:
+        for account in account_views:
+            body = cdt_engine.threshold_alarm(account, cdt)
+            if body:
+                alarms.append(body)
+        return {
+            "enabled": True,
+            "dry_run": True,
+            "summary": plan.get("summary", ""),
+            "refresh": refresh,
+            "plan": plan,
+            "execution": execution,
+            "alarms": alarms,
+            "groups": groups,
+        }
+
+    cdt_state = state.setdefault("cdt", {}) if isinstance(state, dict) else {}
+    if not isinstance(cdt_state, dict):
+        cdt_state = {}
+        if isinstance(state, dict):
+            state["cdt"] = cdt_state
+    alarm_armed = set(str(item) for item in (cdt_state.get("threshold_alarm_armed") or []))
     for account in account_views:
         body = cdt_engine.threshold_alarm(account, cdt)
+        key = str(account.get("id"))
+        rate = cdt_engine.usage_rate(account)
         if body:
             alarms.append(body)
-            if notify is not None and cdt.get("notify_threshold_alarm", True):
-                try:
-                    notify("threshold_alarm", "流量告警", body)
-                except Exception:
-                    pass
+            # Re-arm only after the usage falls back under the alarm line, so a
+            # crossing is reported once instead of every cycle.
+            if key not in alarm_armed:
+                alarm_armed.add(key)
+                if notify is not None and cdt.get("notify_threshold_alarm", True):
+                    try:
+                        notify("threshold_alarm", "流量告警", body)
+                    except Exception:
+                        pass
+        elif rate is not None and rate < cdt_engine.THRESHOLD_ALARM_PCT:
+            alarm_armed.discard(key)
+    if isinstance(state, dict):
+        cdt_state["threshold_alarm_armed"] = sorted(alarm_armed)
 
-    if not dry_run:
-        cdt_engine.apply_assignments_to_config(config, plan, account_views, domains, now)
-        cdt_engine.persist_plan_state(state, plan, now)
+    cdt_engine.apply_assignments_to_config(config, plan, account_views, domains, now)
+    cdt_engine.persist_plan_state(state, plan, now)
 
     return {
         "enabled": True,
@@ -6202,11 +6339,15 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
     }
 
 
-def build_report_accounts(config):
-    """Account rows for the daily report, mirroring the panel's fields."""
+def build_report_accounts(config, evicted_ids=None):
+    """Account rows for the daily report, mirroring the panel's fields.
+
+    ``evicted_ids`` comes from the daemon state so the report can print
+    「超阈值已跳出」 for accounts currently out of the pool.
+    """
     cdt = cdt_engine.cdt_config(config)
+    evicted = {str(item) for item in (evicted_ids or [])}
     rows = []
-    evicted = set()
     for account in configured_accounts(config):
         view = account_view(account, cdt)
         rate = cdt_engine.usage_rate(view)
@@ -6229,9 +6370,14 @@ def build_report_accounts(config):
     return rows
 
 
-def daily_report_chunks(config, now=None):
+def daily_report_chunks(config, now=None, state=None):
     now = now or _now()
-    accounts = build_report_accounts(config)
+    evicted_ids = []
+    if isinstance(state, dict):
+        cdt_state = state.get("cdt")
+        if isinstance(cdt_state, dict):
+            evicted_ids = cdt_state.get("evicted_ids") or []
+    accounts = build_report_accounts(config, evicted_ids)
     site_name = cdt_engine.cdt_config(config).get("site_name") or "AliCloud"
     return notify_templates.build_daily_report(
         accounts, now.strftime("%Y-%m-%d"), site_name
@@ -6285,6 +6431,21 @@ def _require_text(data, name, current="", label=None):
     value = str(data.get(name, current) or "").strip()
     if not value:
         raise CdtActionError("{}不能为空".format(label or name))
+    return value
+
+
+def _resolve_index(index, rows, label):
+    """Validate an edit index. ``None`` means create; anything else must
+    address an existing row, so a negative index cannot silently hit the
+    last entry and overwrite it."""
+    if index is None:
+        return None
+    try:
+        value = int(index)
+    except (TypeError, ValueError):
+        raise CdtActionError("{}序号无效".format(label))
+    if value < 0 or value >= len(rows):
+        raise CdtActionError("{}序号无效: {}".format(label, index), 404)
     return value
 
 
@@ -6581,7 +6742,8 @@ def save_account(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         accounts = config.setdefault("accounts", [])
-        existing = accounts[index] if index is not None and 0 <= index < len(accounts) else None
+        index = _resolve_index(index, accounts, "账号")
+        existing = accounts[index] if index is not None else None
         candidate = dict(existing or {})
         candidate["name"] = _require_text(data, "name", candidate.get("name", ""), "名称")
         candidate["region"] = _require_text(data, "region", candidate.get("region", ""), "地域")
@@ -6692,7 +6854,8 @@ def save_group(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         groups = config.setdefault("groups", [])
-        existing = groups[index] if index is not None and 0 <= index < len(groups) else None
+        index = _resolve_index(index, groups, "分组")
+        existing = groups[index] if index is not None else None
         candidate = dict(existing or {})
         name = _require_text(data, "name", candidate.get("name", ""), "分组名称")
         for other_index, other in enumerate(groups):
@@ -6796,7 +6959,8 @@ def save_domain(guard, data, index=None):
     with guard.config_lock():
         config = guard.load_config()
         domains = config.setdefault("domains", [])
-        existing = domains[index] if index is not None and 0 <= index < len(domains) else None
+        index = _resolve_index(index, domains, "域名")
+        existing = domains[index] if index is not None else None
         candidate = dict(existing or {})
         name = _require_text(data, "name", candidate.get("name", ""), "域名").lower()
         if any(char.isspace() for char in name):
@@ -6851,38 +7015,69 @@ def delete_domain(guard, index):
 
 def assign_domain(guard, index, account_id):
     """Manually point a domain at one account (or release it)."""
-    with guard.config_lock():
-        config = guard.load_config()
-        domains = config.get("domains") or []
-        if index < 0 or index >= len(domains):
-            raise CdtActionError("域名不存在", 404)
-        entry = domains[index]
-        target = None
-        for account in config.get("accounts") or []:
-            if account_id and str(account.get("id")) == str(account_id):
-                target = account
-                break
-        entry["current_account_id"] = str(target.get("id")) if target else None
-        entry["fallback_active"] = False
-        if target and target.get("public_ip"):
-            entry["current_ip"] = str(target["public_ip"])
-        _save(guard, config)
-    if target is None:
-        return {"domain": entry.get("name"), "account": None}
-    try:
-        client = cdt_panel.ddns_client(config)
-        result = cdt_panel.sync_domain(config, entry, str(target.get("public_ip") or ""), client=client)
-    except cdt_panel.CdtPanelError as exc:
-        raise CdtActionError(str(exc), 409)
-    with guard.config_lock():
-        current = guard.load_config()
-        current["domains"] = config.get("domains", current.get("domains", []))
-        _save(guard, current)
-    return {"domain": entry.get("name"), "account": target.get("name"), "ddns": result}
+    with _exclusive(guard, "域名指定"):
+        with guard.config_lock():
+            config = guard.load_config()
+            domains = config.get("domains") or []
+            index = _resolve_index(index, domains, "域名")
+            entry = domains[index]
+            target = None
+            for account in config.get("accounts") or []:
+                if account_id and str(account.get("id")) == str(account_id):
+                    target = account
+                    break
+            entry["current_account_id"] = str(target.get("id")) if target else None
+            entry["fallback_active"] = False
+            if target and target.get("public_ip"):
+                entry["current_ip"] = str(target["public_ip"])
+            _save(guard, config)
+        if target is None:
+            return {"domain": entry.get("name"), "account": None}
+        try:
+            client = cdt_panel.ddns_client(config)
+            result = cdt_panel.sync_domain(
+                config, entry, str(target.get("public_ip") or ""), client=client
+            )
+        except cdt_panel.CdtPanelError as exc:
+            raise CdtActionError(str(exc), 409)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["domains"] = config.get("domains", current.get("domains", []))
+            _save(guard, current)
+        return {"domain": entry.get("name"), "account": target.get("name"), "ddns": result}
+
+
+def _exclusive(guard, label):
+    """Take the scheduler's cycle lock so manual operations cannot race a
+    running round and overwrite config.json with stale account/domain data."""
+    return _Exclusive(guard, label)
+
+
+class _Exclusive:
+    def __init__(self, guard, label):
+        self.guard = guard
+        self.label = label
+        self.context = None
+
+    def __enter__(self):
+        self.context = self.guard.cycle_lock()
+        locked = self.context.__enter__()
+        if not locked:
+            self.context.__exit__(None, None, None)
+            raise CdtActionError("{} 正在执行调度，请稍后重试".format(self.label), 409)
+        return self
+
+    def __exit__(self, *args):
+        return self.context.__exit__(*args)
 
 
 def sync_domains(guard):
     """Force one Cloudflare sync round for every enabled domain."""
+    with _exclusive(guard, "DNS 同步"):
+        return _sync_domains_locked(guard)
+
+
+def _sync_domains_locked(guard):
     config = guard.load_config()
     accounts = cdt_panel.configured_accounts(config)
     views = cdt_engine.build_domain_views(config)
@@ -6931,7 +7126,7 @@ def run_round(guard, dry_run=False):
         if not locked:
             raise CdtActionError("检测任务正在运行，请稍后", 409)
         try:
-            result = guard.run_cdt_round(dry_run=dry_run)
+            result = guard.run_cdt_round(dry_run=dry_run, force=True)
         except Exception as exc:
             raise CdtActionError(guard.compact_error(exc), 502)
     if result is None:
@@ -6940,18 +7135,19 @@ def run_round(guard, dry_run=False):
 
 
 def refresh_accounts(guard):
-    config = guard.load_config()
-    state = guard.load_state()
-    cache = (state.get("cdt") or {}).get("billing")
-    if not isinstance(cache, dict):
-        cache = {}
-    report = cdt_panel.refresh_accounts(config, billing_cache=cache)
-    state.setdefault("cdt", {})["billing"] = cache
-    guard.save_state(state)
-    with guard.config_lock():
-        current = guard.load_config()
-        current["accounts"] = config.get("accounts", current.get("accounts", []))
-        _save(guard, current)
+    with _exclusive(guard, "账号刷新"):
+        config = guard.load_config()
+        state = guard.load_state()
+        cache = (state.get("cdt") or {}).get("billing")
+        if not isinstance(cache, dict):
+            cache = {}
+        report = cdt_panel.refresh_accounts(config, billing_cache=cache)
+        state.setdefault("cdt", {})["billing"] = cache
+        guard.save_state(state)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            _save(guard, current)
     return report
 
 
@@ -6992,7 +7188,7 @@ def probe_account(guard, index):
 
 def send_daily_report(guard):
     config = guard.load_config()
-    chunks = cdt_panel.daily_report_chunks(config)
+    chunks = cdt_panel.daily_report_chunks(config, state=guard.load_state())
     if not chunks:
         raise CdtActionError("没有可发送的日报内容", 409)
     telegram = config.get("telegram", {})
@@ -7863,6 +8059,7 @@ __AG_ALIYUN_RPC_EOF__
 
 import ipaddress
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -7891,6 +8088,22 @@ def is_valid_ip(value):
         return True
     except ValueError:
         return False
+
+
+def is_valid_target(value, record_type="A"):
+    """A/AAAA need a literal address; CNAME takes a hostname.
+
+    ``fallback_address`` is allowed to be a hostname, so a group whose record
+    type is A would otherwise fail forever with ``invalid_ip`` whenever it
+    fell back.
+    """
+    record_type = str(record_type or "A").upper()
+    if record_type == "CNAME":
+        text = str(value or "").strip().rstrip(".")
+        return bool(text) and bool(
+            re.match(r"^[A-Za-z0-9]([A-Za-z0-9\-.]*[A-Za-z0-9])?$", text)
+        )
+    return is_valid_ip(value)
 
 
 def derive_zone(domain):
@@ -7989,9 +8202,13 @@ class CloudflareClient:
         return record
 
     def sync(self, domain, new_ip, zone="", record_type="A", ttl=1, proxied=False, cached=None):
-        if not is_valid_ip(new_ip):
-            return {"status": STATUS_INVALID_IP, "ip": new_ip, "detail": "IP 无效，跳过"}
         record_type = str(record_type or "A").upper()
+        if not is_valid_target(new_ip, record_type):
+            return {
+                "status": STATUS_INVALID_IP,
+                "ip": new_ip,
+                "detail": "{} 记录不接受该值 {}".format(record_type, new_ip),
+            }
         ttl = int(ttl or 1) or 1
         try:
             return self._sync_once(domain, new_ip, zone, record_type, ttl, proxied, cached)
@@ -8726,14 +8943,14 @@ def cdt_menu(guard_module):
                     if not locked:
                         _say("检测任务正在运行，请稍后。")
                     else:
-                        result = guard.run_cdt_round()
+                        result = guard.run_cdt_round(force=True)
                         _say(result["summary"] if result else "CDT 调度未启用。")
             elif raw == "13":
                 with guard.cycle_lock() as locked:
                     if not locked:
                         _say("检测任务正在运行，请稍后。")
                     else:
-                        result = guard.run_cdt_round(dry_run=True)
+                        result = guard.run_cdt_round(dry_run=True, force=True)
                         if not result:
                             _say("CDT 调度未启用。")
                         else:
@@ -11524,7 +11741,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if parts == ["api", "cdt", "report", "preview"]:
                 config = self.server.guard.load_config()
                 try:
-                    chunks = self.server.guard.cdt_panel.daily_report_chunks(config)
+                    chunks = self.server.guard.cdt_panel.daily_report_chunks(
+                        config, state=self.server.guard.load_state()
+                    )
                 except Exception as exc:
                     raise cdt_actions.CdtActionError(
                         self.server.guard.compact_error(exc), 502
@@ -17853,14 +18072,21 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
             "cycle_error" if error_count else "cycle_ok",
             "{} 个错误".format(error_count) if error_count else "检测完成",
         )
-    if not no_notify:
-        try:
-            run_cdt_round(config, started_at=started_at, dry_run=dry_run, notify_events=True)
-        except Exception as exc:
-            LOGGER.error(
-                "CDT 流量调度本轮失败: %s",
-                compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
-            )
+    # ``no_notify`` only suppresses outbound messages; the scheduling round
+    # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
+    # silently skip every DNS/switch decision.
+    try:
+        run_cdt_round(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=not no_notify,
+        )
+    except Exception as exc:
+        LOGGER.error(
+            "CDT 流量调度本轮失败: %s",
+            compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
+        )
     return 1 if error_count else 0
 
 
@@ -17897,7 +18123,32 @@ def cdt_event_notifier(config):
     return notify
 
 
-def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True):
+def cdt_interval_due(config, state, now=None, force=False):
+    """Respect ``check_interval_minutes`` for the scheduling round.
+
+    The scheduler ticks on the instance interval (often 60s), while the flow
+    layer may only want to re-read accounts every N minutes. Manual runs pass
+    ``force=True``.
+    """
+    if force:
+        return True
+    cdt = cdt_engine.cdt_config(config)
+    minutes = max(1, int(cdt.get("check_interval_minutes") or 5))
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    last = str(cdt_state.get("last_refresh_at") or "")
+    if not last:
+        return True
+    try:
+        previous = dt.datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True
+    now = now or dt.datetime.now().astimezone()
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=now.tzinfo)
+    return (now - previous).total_seconds() >= minutes * 60
+
+
+def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
     """Refresh accounts, reconcile groups, execute actions, sync DDNS."""
     config = config or load_config()
     cdt = cdt_engine.cdt_config(config)
@@ -17905,20 +18156,26 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
         return None
     state = load_state()
     now = started_at or dt.datetime.now().astimezone()
+    if not cdt_interval_due(config, state, now, force=force):
+        return None
     notify = cdt_event_notifier(config) if notify_events else None
     result = cdt_panel.run_round(config, state, now=now, notify=notify, dry_run=dry_run)
-    with config_lock():
-        current = load_config()
-        current["accounts"] = config.get("accounts", current.get("accounts", []))
-        current["groups"] = config.get("groups", current.get("groups", []))
-        current["domains"] = config.get("domains", current.get("domains", []))
-        if result and isinstance(result.get("plan"), dict):
+    if not dry_run:
+        with config_lock():
+            current = load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            current["groups"] = config.get("groups", current.get("groups", []))
+            current["domains"] = config.get("domains", current.get("domains", []))
             current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
-        atomic_write_json(CONFIG_FILE, current, mode=0o600)
-    save_state(state)
+            atomic_write_json(CONFIG_FILE, current, mode=0o600)
+        save_state(state)
     if result and result.get("summary"):
-        LOGGER.info("CDT 调度: %s", result["summary"])
-    if result and result.get("execution") and notify_events:
+        LOGGER.info("CDT 调度%s: %s", "演练" if dry_run else "", result["summary"])
+    if result and result.get("execution") and (dry_run or notify_events):
+        if dry_run:
+            planned = (result.get("plan") or {}).get("actions") or []
+            if planned:
+                LOGGER.info("CDT 演练计划 %s 条动作", len(planned))
         failed = result["execution"].get("failed") or []
         if failed:
             LOGGER.warning("CDT 调度有 %s 个动作失败", len(failed))
@@ -17949,7 +18206,7 @@ def send_daily_report_if_due(config=None, now=None):
     if now.hour * 60 + now.minute < hour * 60 + minute:
         return None
     try:
-        chunks = cdt_panel.daily_report_chunks(config, now=now)
+        chunks = cdt_panel.daily_report_chunks(config, now=now, state=state)
     except Exception as exc:
         LOGGER.error("CDT 日报生成失败: %s", compact_error(exc))
         return None
@@ -18544,7 +18801,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "7efd7efecb3b8fdf9f70206ec5de4a3a8464d56500e6eae4f114d4c8d5285cec"
+LOCAL_RELEASE_ID = "657d6caf68c0435cf166dfc04def0db10e15e0ad2586fc5360b8990567b20a52"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
