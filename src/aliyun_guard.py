@@ -2727,6 +2727,13 @@ def send_daily_report_if_due(config=None, now=None):
     cdt = cdt_engine.cdt_config(config)
     if not cdt.get("daily_report_enabled", True):
         return None
+    telegram = config.get("telegram", {})
+    # Without a token/chat id every round would log the same failure; let the
+    # operator see it once per day instead of once per cycle.
+    if not str(telegram.get("bot_token") or "").strip() or not str(
+        telegram.get("chat_id") or ""
+    ).strip():
+        return None
     now = now or dt.datetime.now().astimezone()
     today = now.strftime("%Y-%m-%d")
     state = load_state()
@@ -2743,7 +2750,6 @@ def send_daily_report_if_due(config=None, now=None):
         return None
     if not chunks:
         return None
-    telegram = config.get("telegram", {})
     for chunk in chunks:
         try:
             send_telegram_message(telegram, chunk["text"])

@@ -17932,6 +17932,13 @@ def send_daily_report_if_due(config=None, now=None):
     cdt = cdt_engine.cdt_config(config)
     if not cdt.get("daily_report_enabled", True):
         return None
+    telegram = config.get("telegram", {})
+    # Without a token/chat id every round would log the same failure; let the
+    # operator see it once per day instead of once per cycle.
+    if not str(telegram.get("bot_token") or "").strip() or not str(
+        telegram.get("chat_id") or ""
+    ).strip():
+        return None
     now = now or dt.datetime.now().astimezone()
     today = now.strftime("%Y-%m-%d")
     state = load_state()
@@ -17948,7 +17955,6 @@ def send_daily_report_if_due(config=None, now=None):
         return None
     if not chunks:
         return None
-    telegram = config.get("telegram", {})
     for chunk in chunks:
         try:
             send_telegram_message(telegram, chunk["text"])
@@ -18538,7 +18544,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "e4cf18925352a15fb728a0a27976f5ef8127fc9116540fc53ddb365bee57fb93"
+LOCAL_RELEASE_ID = "7efd7efecb3b8fdf9f70206ec5de4a3a8464d56500e6eae4f114d4c8d5285cec"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

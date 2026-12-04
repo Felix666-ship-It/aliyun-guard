@@ -339,6 +339,7 @@ class PanelRoundTests(unittest.TestCase):
 class DailyReportTests(unittest.TestCase):
     def test_send_daily_report_once_per_day(self):
         config = base_config(accounts=[make_account("a")])
+        config["telegram"] = {"bot_token": "t", "chat_id": "1", "timeout_seconds": 5}
         sent = []
         with ConfigSandbox(config) as box:
             with mock.patch.object(guard, "send_telegram_message", lambda telegram, text: sent.append(text)):
@@ -349,13 +350,27 @@ class DailyReportTests(unittest.TestCase):
             self.assertTrue(sent)
             self.assertEqual(box.state()["cdt"]["daily_report_date"], "2026-07-16")
 
+    def test_skips_report_when_telegram_missing(self):
+        config = base_config(accounts=[make_account("a")])
+        config["telegram"] = {"bot_token": "", "chat_id": ""}
+        with ConfigSandbox(config) as box:
+            with mock.patch.object(guard, "send_telegram_message") as send:
+                result = guard.send_daily_report_if_due(
+                    guard.load_config(), now=dt.datetime(2026, 7, 16, 12, 0)
+                )
+            self.assertIsNone(result)
+            send.assert_not_called()
+            self.assertNotIn("daily_report_date", (box.state().get("cdt") or {}))
+
     def test_daily_report_respects_time_and_switch(self):
         config = base_config(accounts=[make_account("a")], cdt={"daily_report_time": "09:00"})
+        config["telegram"] = {"bot_token": "t", "chat_id": "1", "timeout_seconds": 5}
         with ConfigSandbox(config):
             self.assertIsNone(
                 guard.send_daily_report_if_due(guard.load_config(), now=dt.datetime(2026, 7, 16, 8, 0))
             )
         config = base_config(accounts=[make_account("a")], cdt={"daily_report_enabled": False})
+        config["telegram"] = {"bot_token": "t", "chat_id": "1", "timeout_seconds": 5}
         with ConfigSandbox(config):
             self.assertIsNone(
                 guard.send_daily_report_if_due(guard.load_config(), now=dt.datetime(2026, 7, 16, 23, 0))
