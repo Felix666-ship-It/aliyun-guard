@@ -214,5 +214,62 @@ class HtmlSanityTests(unittest.TestCase):
         self.assertEqual(self.html.count('<form id="cdtAccountForm">'), 1)
 
 
+class JsonSafetyTests(unittest.TestCase):
+    def test_datetime_in_payload_is_serializable(self):
+        """The scheduling reply carries datetimes; json.dumps used to raise
+        and the web layer answered 500."""
+        import datetime as _dt
+
+        now = _dt.datetime(2026, 7, 16, 12, 0, tzinfo=_dt.timezone.utc)
+        payload = {
+            "plan": {
+                "interval_anchor_by_group": {"__legacy__": now},
+                "actions": [{"kind": "dns", "detail": "x"}],
+            },
+            "nested": [now, {"at": now}],
+        }
+        encoded = web_panel._json_safe(payload)
+        text = json.dumps(encoded, ensure_ascii=False)
+        self.assertIn("2026-07-16T12:00:00+00:00", text)
+        self.assertEqual(encoded["nested"][0], "2026-07-16T12:00:00+00:00")
+
+    def test_scalars_pass_through(self):
+        self.assertEqual(web_panel._json_safe({"a": None, "b": 1, "c": 1.5, "d": True}),
+                         {"a": None, "b": 1, "c": 1.5, "d": True})
+
+    def test_run_endpoint_returns_datetime_plan(self):
+        with ConfigSandbox(base_config(
+            accounts=[make_account("a", used=199.0), make_account("b", used=10.0, ip="2.2.2.2")],
+            domains=[make_domain()],
+        )) as box:
+            config = box.load()
+            config["cdt"]["enabled"] = True
+            config["cdt"]["switch_mode"] = "time"
+            config["cdt"]["time_switch_mode"] = "interval"
+            config["cdt"]["custom_interval_minutes"] = 60
+            box.config_file.write_text(json.dumps(config), encoding="utf-8")
+
+            class Fake:
+                def __init__(self, row):
+                    self.row = row
+
+                def cdt_traffic_gb(self):
+                    return self.row.get("traffic_gb") or 0
+
+                def describe_instances(self, ids, region=None):
+                    return {ids[0]: {"status": "Running",
+                                     "public_ip": self.row.get("public_ip") or ""}}
+
+                def billing(self, currency="USD"):
+                    return {"cost": 0}
+
+            handler = HandlerHarness(["api", "cdt", "run"], {"dry_run": True})
+            with mock.patch("cdt_panel.client_for", lambda row, **kw: Fake(row)):
+                handler.do_POST()
+            status, payload = handler.response
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

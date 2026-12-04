@@ -11004,6 +11004,25 @@ def management_payload(guard):
     return payload
 
 
+def _json_safe(value):
+    """Convert datetimes (and anything else json cannot encode) to text.
+
+    The CDT scheduling reply carries plan anchors as datetimes; without this
+    the whole response would fail to serialise and surface as a 500.
+    """
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dt.datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _read_recent_log_path(path, limit):
     if not path.exists():
         return []
@@ -11606,7 +11625,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _json(self, value, status=200, extra=None):
-        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            _json_safe(value), ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
         self._base_headers("application/json; charset=utf-8", len(body), status, extra)
         self.wfile.write(body)
 
@@ -18823,7 +18844,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "dbf1c432f5fdd39d9700dd6131ee18077778db34c9f0bc8c335bedfb85d2b836"
+LOCAL_RELEASE_ID = "5fd0b58d7ae027c6bf2f7afad610e9e6ec99f28e09ef038482a4d12c0cbafd9c"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

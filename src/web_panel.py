@@ -355,6 +355,25 @@ def management_payload(guard):
     return payload
 
 
+def _json_safe(value):
+    """Convert datetimes (and anything else json cannot encode) to text.
+
+    The CDT scheduling reply carries plan anchors as datetimes; without this
+    the whole response would fail to serialise and surface as a 500.
+    """
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dt.datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _read_recent_log_path(path, limit):
     if not path.exists():
         return []
@@ -957,7 +976,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _json(self, value, status=200, extra=None):
-        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            _json_safe(value), ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
         self._base_headers("application/json; charset=utf-8", len(body), status, extra)
         self.wfile.write(body)
 
