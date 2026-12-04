@@ -1,6 +1,6 @@
 FROM python:3.11-slim-bookworm
 
-ARG APP_VERSION=1.6.25
+ARG APP_VERSION=1.7.0
 LABEL org.opencontainers.image.title="Aliyun Guard" \
       org.opencontainers.image.version="${APP_VERSION}" \
       org.opencontainers.image.source="https://github.com/Felix666-ship-It/aliyun-guard"
@@ -31,6 +31,8 @@ WORKDIR /opt/aliyun-guard
 COPY src/aliyun_guard.py src/manager.py src/telegram_proxy.py src/telegram_control.py ./
 COPY src/backup_manager.py src/s3_backup.py src/watchdog.py ./
 COPY src/web_actions.py src/web_panel.py src/web_panel.html ./
+COPY src/cdt_engine.py src/cdt_panel.py src/cdt_actions.py src/cdt_bot.py ./
+COPY src/aliyun_rpc.py src/ddns.py src/notify_templates.py src/cdt_menu.py ./
 COPY version.json ./version.json
 COPY docker/entrypoint.sh /usr/local/bin/aliyun-guard-container
 
@@ -38,7 +40,7 @@ RUN chmod 700 /usr/local/bin/aliyun-guard-container \
     && mkdir -p /data/logs /opt/aliyun-guard/bin \
     && chmod 700 /data /data/logs /opt/aliyun-guard /opt/aliyun-guard/bin \
     && python -m py_compile \
-        aliyun_guard.py manager.py telegram_proxy.py telegram_control.py backup_manager.py s3_backup.py watchdog.py web_actions.py web_panel.py
+        aliyun_guard.py manager.py telegram_proxy.py telegram_control.py backup_manager.py s3_backup.py watchdog.py web_actions.py web_panel.py cdt_engine.py cdt_panel.py cdt_actions.py cdt_bot.py aliyun_rpc.py ddns.py notify_templates.py cdt_menu.py
 
 VOLUME ["/data", "/opt/aliyun-guard/bin"]
 EXPOSE 8765

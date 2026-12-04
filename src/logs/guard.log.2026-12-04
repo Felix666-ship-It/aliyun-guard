@@ -1,0 +1,143 @@
+2026-12-04 23:59:31,367 - INFO - [HK] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,367 - INFO - [SG] 流量 12.50/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,369 - INFO - [HK-1] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,369 - INFO - [HK-2] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,371 - ERROR - [HK-1] CDT 流量查询失败: temporary
+2026-12-04 23:59:31,371 - ERROR - [HK-2] CDT 流量查询失败: temporary
+2026-12-04 23:59:31,373 - ERROR - [HK] BSS 账单查询失败: NoPermission
+2026-12-04 23:59:31,373 - INFO - [HK] 已提交保活启动请求
+2026-12-04 23:59:31,373 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 已启动并确认实例运行
+2026-12-04 23:59:31,374 - INFO - [HK] 本月实例账单 ¥12.34 (CNY)
+2026-12-04 23:59:31,374 - INFO - [HK] 流量 10.00/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,374 - ERROR - [HK] CDT 流量查询失败: bad key
+2026-12-04 23:59:31,375 - INFO - [HK] 流量 200.00/180.00 GB，状态 Running，结果: 演练：流量达到阈值，应停止实例
+2026-12-04 23:59:31,375 - WARNING - [HK] 流量达到阈值，已提交停止请求
+2026-12-04 23:59:31,375 - INFO - [HK] 流量 180.00/180.00 GB，状态 Running，结果: 流量达到阈值，已停止并确认实例关机
+2026-12-04 23:59:31,376 - INFO - [HK] 监控已暂停
+2026-12-04 23:59:31,376 - INFO - [HK] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:31,376 - INFO - [HK] 已提交保活启动请求
+2026-12-04 23:59:31,376 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 已启动并确认实例运行
+2026-12-04 23:59:31,377 - INFO - Telegram 本轮汇总通知发送成功
+2026-12-04 23:59:31,427 - INFO - [HK] 流量 180.00/180.00 GB，状态 Stopped，结果: 流量达到阈值，实例保持关机
+2026-12-04 23:59:31,427 - INFO - [HK] 已提交定时启动请求
+2026-12-04 23:59:31,427 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 定时开机已执行并确认实例运行
+2026-12-04 23:59:31,428 - ERROR - [HK] CDT 流量查询失败: temporary
+2026-12-04 23:59:31,428 - INFO - [HK] 已提交定时关机请求
+2026-12-04 23:59:31,428 - INFO - [HK] 计划关机时段，状态 Running，结果: 定时关机已执行并确认实例停止
+2026-12-04 23:59:31,633 - INFO - Telegram 管理员 123 执行了一轮检测
+2026-12-04 23:59:31,633 - WARNING - Telegram 菜单删除失败，改为收起按钮: message is too old
+2026-12-04 23:59:31,636 - INFO - Telegram Bot 控制已丢弃启用前的待处理消息
+2026-12-04 23:59:32,478 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:32,481 - INFO - Telegram 管理员 123 修改实例 i-test-control 定时计划为 22:30-06:15
+2026-12-04 23:59:32,482 - INFO - Telegram 管理员 123 启用实例 i-test-control 定时计划
+2026-12-04 23:59:32,703 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:32,704 - INFO - Telegram 管理员 123 请求启动实例 i-test-control
+2026-12-04 23:59:32,922 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:33,141 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:33,142 - WARNING - Telegram Bot 控制拒绝未授权用户: 999
+2026-12-04 23:59:34,234 - WARNING - Unexpected subscription import error: RuntimeError
+2026-12-04 23:59:34,312 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:34,313 - INFO - Web 127.0.0.1 - "POST /api/backup/create HTTP/1.1" 403 -
+2026-12-04 23:59:34,443 - INFO - Web 127.0.0.1 - "POST /api/backup/create HTTP/1.1" 200 -
+2026-12-04 23:59:34,444 - INFO - Web 127.0.0.1 - "POST /api/discovery/scan HTTP/1.1" 200 -
+2026-12-04 23:59:34,962 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:34,963 - INFO - Web 127.0.0.1 - "POST /api/billing/refresh HTTP/1.1" 202 -
+2026-12-04 23:59:34,964 - INFO - Web 127.0.0.1 - "GET /api/job HTTP/1.1" 200 -
+2026-12-04 23:59:35,475 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 401 -
+2026-12-04 23:59:35,990 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:36,510 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:36,511 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 401 -
+2026-12-04 23:59:36,513 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 200 -
+2026-12-04 23:59:37,026 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:37,028 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 403 -
+2026-12-04 23:59:37,037 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 200 -
+2026-12-04 23:59:37,043 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=0&limit=200 HTTP/1.1" 200 -
+2026-12-04 23:59:37,047 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 200 -
+2026-12-04 23:59:37,048 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=0 HTTP/1.1" 200 -
+2026-12-04 23:59:37,049 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=../../etc/passwd HTTP/1.1" 400 -
+2026-12-04 23:59:37,562 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:37,564 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 200 -
+2026-12-04 23:59:38,082 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:38,084 - INFO - Web 127.0.0.1 - "POST /api/telegram/nodes HTTP/1.1" 400 -
+2026-12-04 23:59:38,600 - INFO - Web 127.0.0.1 - "GET /api/management HTTP/1.1" 401 -
+2026-12-04 23:59:38,608 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:38,609 - INFO - Web 127.0.0.1 - "GET /api/management HTTP/1.1" 200 -
+2026-12-04 23:59:39,125 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:39,127 - INFO - Web 127.0.0.1 - "POST /api/run HTTP/1.1" 202 -
+2026-12-04 23:59:39,127 - INFO - Web 127.0.0.1 - "GET /api/job HTTP/1.1" 200 -
+2026-12-04 23:59:39,646 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:39,648 - INFO - Web 127.0.0.1 - "POST /api/run HTTP/1.1" 202 -
+2026-12-04 23:59:39,649 - INFO - Web 127.0.0.1 - "GET /api/job HTTP/1.1" 200 -
+2026-12-04 23:59:40,163 - INFO - Web 127.0.0.1 - "GET /api/s3-backup/list HTTP/1.1" 401 -
+2026-12-04 23:59:40,171 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:40,172 - INFO - Web 127.0.0.1 - "POST /api/s3-backup/run HTTP/1.1" 403 -
+2026-12-04 23:59:40,173 - INFO - Web 127.0.0.1 - "POST /api/s3-backup/run HTTP/1.1" 200 -
+2026-12-04 23:59:40,174 - INFO - Web 127.0.0.1 - "GET /api/s3-backup/list HTTP/1.1" 200 -
+2026-12-04 23:59:40,696 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:40,697 - INFO - Web 127.0.0.1 - "POST /api/instances/0/schedule HTTP/1.1" 403 -
+2026-12-04 23:59:40,701 - INFO - Web 127.0.0.1 - "POST /api/instances/0/schedule HTTP/1.1" 200 -
+2026-12-04 23:59:41,717 - INFO - Web 127.0.0.1 - "GET /api/session HTTP/1.1" 200 -
+2026-12-04 23:59:42,229 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:42,238 - INFO - Web 127.0.0.1 - "POST /api/settings HTTP/1.1" 200 -
+2026-12-04 23:59:42,748 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:42,752 - INFO - Web 127.0.0.1 - "POST /api/telegram/identity HTTP/1.1" 200 -
+2026-12-04 23:59:43,269 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:43,271 - INFO - Web 127.0.0.1 - "POST /api/update/install HTTP/1.1" 202 -
+2026-12-04 23:59:43,779 - INFO - Web 127.0.0.1 - "GET /api/update/progress HTTP/1.1" 200 -
+2026-12-04 23:59:54,201 - INFO - [HK] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,201 - INFO - [SG] 流量 12.50/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,203 - INFO - [HK-1] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,203 - INFO - [HK-2] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,205 - ERROR - [HK-1] CDT 流量查询失败: temporary
+2026-12-04 23:59:54,205 - ERROR - [HK-2] CDT 流量查询失败: temporary
+2026-12-04 23:59:54,206 - ERROR - [HK] BSS 账单查询失败: NoPermission
+2026-12-04 23:59:54,206 - INFO - [HK] 已提交保活启动请求
+2026-12-04 23:59:54,206 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 已启动并确认实例运行
+2026-12-04 23:59:54,207 - INFO - [HK] 本月实例账单 ¥12.34 (CNY)
+2026-12-04 23:59:54,207 - INFO - [HK] 流量 10.00/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,207 - ERROR - [HK] CDT 流量查询失败: bad key
+2026-12-04 23:59:54,207 - INFO - [HK] 流量 200.00/180.00 GB，状态 Running，结果: 演练：流量达到阈值，应停止实例
+2026-12-04 23:59:54,208 - WARNING - [HK] 流量达到阈值，已提交停止请求
+2026-12-04 23:59:54,208 - INFO - [HK] 流量 180.00/180.00 GB，状态 Running，结果: 流量达到阈值，已停止并确认实例关机
+2026-12-04 23:59:54,208 - INFO - [HK] 监控已暂停
+2026-12-04 23:59:54,208 - INFO - [HK] 流量 46.22/180.00 GB，状态 Running，结果: 流量安全，实例运行正常
+2026-12-04 23:59:54,209 - INFO - [HK] 已提交保活启动请求
+2026-12-04 23:59:54,209 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 已启动并确认实例运行
+2026-12-04 23:59:54,210 - INFO - Telegram 本轮汇总通知发送成功
+2026-12-04 23:59:54,257 - INFO - [HK] 流量 180.00/180.00 GB，状态 Stopped，结果: 流量达到阈值，实例保持关机
+2026-12-04 23:59:54,258 - INFO - [HK] 已提交定时启动请求
+2026-12-04 23:59:54,258 - INFO - [HK] 流量 10.00/180.00 GB，状态 Stopped，结果: 定时开机已执行并确认实例运行
+2026-12-04 23:59:54,258 - ERROR - [HK] CDT 流量查询失败: temporary
+2026-12-04 23:59:54,258 - INFO - [HK] 已提交定时关机请求
+2026-12-04 23:59:54,259 - INFO - [HK] 计划关机时段，状态 Running，结果: 定时关机已执行并确认实例停止
+2026-12-04 23:59:54,413 - INFO - Telegram 管理员 123 执行了一轮检测
+2026-12-04 23:59:54,414 - WARNING - Telegram 菜单删除失败，改为收起按钮: message is too old
+2026-12-04 23:59:54,416 - INFO - Telegram Bot 控制已丢弃启用前的待处理消息
+2026-12-04 23:59:55,257 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:55,259 - INFO - Telegram 管理员 123 修改实例 i-test-control 定时计划为 22:30-06:15
+2026-12-04 23:59:55,261 - INFO - Telegram 管理员 123 启用实例 i-test-control 定时计划
+2026-12-04 23:59:55,483 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:55,489 - INFO - Telegram 管理员 123 请求启动实例 i-test-control
+2026-12-04 23:59:55,708 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:55,929 - WARNING - Telegram 消息编辑失败，改为发送新消息: Telegram HTTP 404: {"ok":false,"error_code":404,"description":"Not Found"}
+2026-12-04 23:59:55,929 - WARNING - Telegram Bot 控制拒绝未授权用户: 999
+2026-12-04 23:59:56,937 - WARNING - Unexpected subscription import error: RuntimeError
+2026-12-04 23:59:57,015 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:57,017 - INFO - Web 127.0.0.1 - "POST /api/backup/create HTTP/1.1" 403 -
+2026-12-04 23:59:57,125 - INFO - Web 127.0.0.1 - "POST /api/backup/create HTTP/1.1" 200 -
+2026-12-04 23:59:57,126 - INFO - Web 127.0.0.1 - "POST /api/discovery/scan HTTP/1.1" 200 -
+2026-12-04 23:59:57,654 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:57,655 - INFO - Web 127.0.0.1 - "POST /api/billing/refresh HTTP/1.1" 202 -
+2026-12-04 23:59:57,656 - INFO - Web 127.0.0.1 - "GET /api/job HTTP/1.1" 200 -
+2026-12-04 23:59:58,171 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 401 -
+2026-12-04 23:59:58,700 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:59,217 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:59,217 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 401 -
+2026-12-04 23:59:59,219 - INFO - Web 127.0.0.1 - "GET /api/dashboard HTTP/1.1" 200 -
+2026-12-04 23:59:59,737 - INFO - Web 127.0.0.1 - "POST /api/login HTTP/1.1" 200 -
+2026-12-04 23:59:59,739 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 403 -
+2026-12-04 23:59:59,748 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 200 -
+2026-12-04 23:59:59,750 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=0&limit=200 HTTP/1.1" 200 -
+2026-12-04 23:59:59,753 - INFO - Web 127.0.0.1 - "POST /api/instances/0/logging HTTP/1.1" 200 -
+2026-12-04 23:59:59,755 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=0 HTTP/1.1" 200 -
+2026-12-04 23:59:59,755 - INFO - Web 127.0.0.1 - "GET /api/logs?instance=../../etc/passwd HTTP/1.1" 400 -

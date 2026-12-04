@@ -23,6 +23,7 @@ import time
 import urllib.parse
 
 import web_actions
+import cdt_actions
 
 try:
     import fcntl
@@ -30,7 +31,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.6.25"
+APP_VERSION = "1.7.0"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 PID_FILE = APP_DIR / "web-panel.pid"
@@ -1082,7 +1083,33 @@ class PanelHandler(BaseHTTPRequestHandler):
                 with self.server.job_lock:
                     self._json(dict(self.server.job))
                 return
+            if parts == ["api", "cdt"]:
+                self._json({"ok": True, "cdt": cdt_actions.payload(self.server.guard)})
+                return
+            if parts == ["api", "cdt", "report", "preview"]:
+                config = self.server.guard.load_config()
+                try:
+                    chunks = self.server.guard.cdt_panel.daily_report_chunks(config)
+                except Exception as exc:
+                    raise cdt_actions.CdtActionError(
+                        self.server.guard.compact_error(exc), 502
+                    )
+                self._json(
+                    {
+                        "ok": True,
+                        "chunks": [
+                            {"text": chunk["text"], "html": chunk["html"], "accounts": chunk["accounts"]}
+                            for chunk in chunks
+                        ],
+                    }
+                )
+                return
             raise WebPanelError("接口不存在", 404)
+        except cdt_actions.CdtActionError as exc:
+            payload = {"ok": False, "error": str(exc)}
+            if exc.details is not None:
+                payload["details"] = exc.details
+            self._json(payload, exc.status)
         except web_actions.ManagementError as exc:
             payload = {"ok": False, "error": str(exc)}
             if exc.details is not None:
@@ -1322,7 +1349,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                     )
                     self._json({"ok": True, "result": result})
                     return
+            cdt_response = self._handle_cdt_post(parts)
+            if cdt_response:
+                return
             raise WebPanelError("接口不存在", 404)
+        except cdt_actions.CdtActionError as exc:
+            payload = {"ok": False, "error": str(exc)}
+            if exc.details is not None:
+                payload["details"] = exc.details
+            self._json(payload, exc.status)
         except web_actions.ManagementError as exc:
             payload = {"ok": False, "error": str(exc)}
             if exc.details is not None:
@@ -1339,6 +1374,104 @@ class PanelHandler(BaseHTTPRequestHandler):
         finally:
             if mutation_acquired:
                 self.server.mutation_lock.release()
+
+    def _handle_cdt_post(self, parts):
+        """CDT scheduling endpoints. Returns True when the route matched."""
+        guard = self.server.guard
+        if not parts or parts[:2] != ["api", "cdt"]:
+            return False
+        rest = parts[2:]
+        if rest == ["settings"]:
+            self._json({"ok": True, "cdt": cdt_actions.update_settings(guard, self._read_json())})
+            return True
+        if rest == ["run"]:
+            data = self._read_json()
+            result = cdt_actions.run_round(guard, dry_run=bool(data.get("dry_run", False)))
+            self._json({"ok": True, "result": result})
+            return True
+        if rest == ["refresh"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.refresh_accounts(guard)})
+            return True
+        if rest == ["dns", "sync"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.sync_domains(guard)})
+            return True
+        if rest == ["report", "send"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.send_daily_report(guard)})
+            return True
+        if rest == ["accounts"]:
+            data = self._read_json()
+            index = data.get("index")
+            if index in ("", None):
+                index = None
+            else:
+                try:
+                    index = int(index)
+                except (TypeError, ValueError):
+                    raise WebPanelError("账号序号无效")
+            self._json({"ok": True, "result": cdt_actions.save_account(guard, data, index)})
+            return True
+        if len(rest) == 3 and rest[0] == "accounts":
+            index = self._index(rest[1], "账号")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_account(guard, index)})
+                return True
+            if rest[2] == "eip":
+                self._json({"ok": True, "result": cdt_actions.replace_eip(guard, data.get("account_id") or data.get("id"))})
+                return True
+            if rest[2] == "probe":
+                self._json({"ok": True, "result": cdt_actions.probe_account(guard, index)})
+                return True
+            if rest[2] == "groups":
+                self._json({"ok": True, "result": cdt_actions.set_account_groups(guard, index, data.get("group_ids") or [])})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_account(guard, data, index)})
+                return True
+            return False
+        if rest == ["groups"]:
+            self._json({"ok": True, "result": cdt_actions.save_group(guard, self._read_json())})
+            return True
+        if len(rest) == 3 and rest[0] == "groups":
+            index = self._index(rest[1], "分组")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_group(guard, index)})
+                return True
+            if rest[2] == "pause":
+                self._json({"ok": True, "result": cdt_actions.toggle_group(guard, index, data.get("paused"))})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_group(guard, data, index)})
+                return True
+            return False
+        if rest == ["domains"]:
+            self._json({"ok": True, "result": cdt_actions.save_domain(guard, self._read_json())})
+            return True
+        if len(rest) == 3 and rest[0] == "domains":
+            index = self._index(rest[1], "域名")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_domain(guard, index)})
+                return True
+            if rest[2] == "assign":
+                self._json({"ok": True, "result": cdt_actions.assign_domain(guard, index, data.get("account_id"))})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_domain(guard, data, index)})
+                return True
+            return False
+        return False
+
+    @staticmethod
+    def _index(value, label):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise WebPanelError("{}序号无效".format(label))
 
     def _handle_login(self):
         address = self.client_address[0]

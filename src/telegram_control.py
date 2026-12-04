@@ -11,6 +11,8 @@ import secrets
 import threading
 import time
 
+import cdt_bot
+
 
 POLL_TIMEOUT_SECONDS = 20
 RETRY_WAIT_SECONDS = 5
@@ -24,6 +26,10 @@ BOT_COMMANDS = [
     {"command": "poweron", "description": "选择实例开机"},
     {"command": "poweroff", "description": "选择实例关机"},
     {"command": "schedule", "description": "管理定时开关机"},
+    {"command": "cdt", "description": "CDT 流量调度总览"},
+    {"command": "domains", "description": "查看域名与 DDNS"},
+    {"command": "groups", "description": "查看分组"},
+    {"command": "eip", "description": "更换实例 EIP"},
     {"command": "help", "description": "显示控制菜单"},
 ]
 
@@ -339,6 +345,11 @@ class TelegramControlService:
                     {"text": "⏹ 实例关机", "callback_data": "ag:list:stop"},
                 ],
                 [{"text": "🕒 定时计划", "callback_data": "ag:schedule"}],
+                [
+                    {"text": "📈 CDT 调度", "callback_data": "ag:cdt"},
+                    {"text": "🌐 域名", "callback_data": "ag:domains"},
+                ],
+                [{"text": "🔄 更换 EIP", "callback_data": "ag:eip"}],
                 [{"text": "✖ 关闭菜单", "callback_data": "ag:close"}],
             ]
         }
@@ -353,6 +364,10 @@ class TelegramControlService:
             "/poweron <序号或实例ID> - 开机\n"
             "/poweroff <序号或实例ID> - 关机\n"
             "/schedule [序号或实例ID] - 定时计划\n"
+            "/cdt - CDT 流量调度总览\n"
+            "/domains - 域名与 Cloudflare DDNS\n"
+            "/groups - 分组与切换模式\n"
+            "/eip - 更换实例 EIP\n"
             "/help - 显示控制菜单\n\n"
             "检测和关机需要确认；关机状态开机需要连续确认两次。"
         )
@@ -858,6 +873,10 @@ class TelegramControlService:
         parts = text.split()
         command = parts[0].split("@", 1)[0].lower()
         argument = " ".join(parts[1:]).strip()
+        if cdt_bot.handle_command(
+            self, config, telegram, chat_id, command, argument
+        ):
+            return
         if command in ("/start", "/help", "/menu"):
             self._send_help(telegram, chat_id)
         elif command == "/status":
@@ -1091,6 +1110,10 @@ class TelegramControlService:
         if data == "ag:schedule":
             self._answer_callback(telegram, callback_id)
             self._schedule_choices(telegram, chat_id, config, message_id=message_id)
+            return
+        if cdt_bot.handle_callback(
+            self, config, telegram, chat_id, data, callback_id, message_id
+        ):
             return
         if data.startswith("ag:sched:view:"):
             try:
