@@ -7122,15 +7122,18 @@ def _sync_domains_locked(guard):
 
 
 def run_round(guard, dry_run=False):
-    with guard.cycle_lock() as locked:
-        if not locked:
-            raise CdtActionError("检测任务正在运行，请稍后", 409)
-        try:
-            result = guard.run_cdt_round(dry_run=dry_run, force=True)
-        except Exception as exc:
-            raise CdtActionError(guard.compact_error(exc), 502)
+    """Manual scheduling round.
+
+    ``run_cdt_round`` already serialises through the cycle lock, so this must
+    not take it again: the lock is non-reentrant and a nested acquisition
+    always fails, which surfaced as a 500 on ``/api/cdt/run``.
+    """
+    try:
+        result = guard.run_cdt_round(dry_run=dry_run, force=True)
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
     if result is None:
-        raise CdtActionError("CDT 调度未启用", 409)
+        raise CdtActionError("CDT 调度未启用或未到检查间隔", 409)
     return result
 
 
@@ -8939,23 +8942,17 @@ def cdt_menu(guard_module):
                     cdt_actions.delete_domain(guard, index)
                     _say("已删除。")
             elif raw == "12":
-                with guard.cycle_lock() as locked:
-                    if not locked:
-                        _say("检测任务正在运行，请稍后。")
-                    else:
-                        result = guard.run_cdt_round(force=True)
-                        _say(result["summary"] if result else "CDT 调度未启用。")
+                # run_cdt_round takes the cycle lock itself; wrapping it would
+                # deadlock the non-reentrant lock.
+                result = guard.run_cdt_round(force=True)
+                _say(result["summary"] if result else "CDT 调度未启用或正在运行。")
             elif raw == "13":
-                with guard.cycle_lock() as locked:
-                    if not locked:
-                        _say("检测任务正在运行，请稍后。")
-                    else:
-                        result = guard.run_cdt_round(dry_run=True, force=True)
-                        if not result:
-                            _say("CDT 调度未启用。")
-                        else:
-                            for action in (result.get("plan") or {}).get("actions") or []:
-                                _say("· {} {}".format(action["kind"], action["detail"]))
+                result = guard.run_cdt_round(dry_run=True, force=True)
+                if not result:
+                    _say("CDT 调度未启用或正在运行。")
+                else:
+                    for action in (result.get("plan") or {}).get("actions") or []:
+                        _say("· {} {}".format(action["kind"], action["detail"]))
             elif raw == "14":
                 report = cdt_actions.refresh_accounts(guard)
                 _say(
@@ -18074,13 +18071,15 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
         )
     # ``no_notify`` only suppresses outbound messages; the scheduling round
     # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
-    # silently skip every DNS/switch decision.
+    # silently skip every DNS/switch decision. The cycle lock is already held
+    # here, so call the panel layer directly instead of re-entering the lock.
     try:
-        run_cdt_round(
+        run_cdt_round_locked(
             config,
             started_at=started_at,
             dry_run=dry_run,
             notify_events=not no_notify,
+            force=True,
         )
     except Exception as exc:
         LOGGER.error(
@@ -18149,7 +18148,30 @@ def cdt_interval_due(config, state, now=None, force=False):
 
 
 def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
-    """Refresh accounts, reconcile groups, execute actions, sync DDNS."""
+    """Refresh accounts, reconcile groups, execute actions, sync DDNS.
+
+    This is the single place that takes the cycle lock for flow scheduling, so
+    callers (web, bot, CLI) must not wrap it again.
+    """
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    with cycle_lock() as locked:
+        if not locked:
+            LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
+            return None
+        return run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=notify_events,
+            force=force,
+        )
+
+
+def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Scheduling body; the caller must already hold the cycle lock."""
     config = config or load_config()
     cdt = cdt_engine.cdt_config(config)
     if not cdt.get("enabled"):
@@ -18801,7 +18823,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "657d6caf68c0435cf166dfc04def0db10e15e0ad2586fc5360b8990567b20a52"
+LOCAL_RELEASE_ID = "dbf1c432f5fdd39d9700dd6131ee18077778db34c9f0bc8c335bedfb85d2b836"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

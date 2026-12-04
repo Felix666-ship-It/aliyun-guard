@@ -515,5 +515,31 @@ class AnchorRoundTripTests(unittest.TestCase):
         self.assertIsNotNone(second)
 
 
+class LockReentrancyTests(unittest.TestCase):
+    def test_manual_round_does_not_nest_cycle_lock(self):
+        """cdt_actions.run_round used to take the lock and then call a helper
+        that took it again; the non-reentrant lock made /api/cdt/run a 500."""
+        source = (ROOT / "src" / "cdt_actions.py").read_text(encoding="utf-8")
+        body = source[source.index("def run_round(guard"):]
+        marker = chr(10) + "def "
+        cut = body.index(marker, 5) if marker in body[5:] else len(body)
+        self.assertNotIn("cycle_lock", body[:cut])
+
+    def test_manual_round_works_end_to_end(self):
+        config = base_config(accounts=[make_account("a")], domains=[make_domain()])
+        config["cdt"]["enabled"] = True
+        config["cdt"]["daily_report_enabled"] = False
+        with ConfigSandbox(config):
+            with mock.patch.object(cdt_panel, "client_for", lambda row, **kw: FakeCloud(row)),                  mock.patch.object(cdt_panel, "ddns_client", side_effect=cdt_panel.CdtPanelError("x")):
+                result = cdt_actions.run_round(guard, dry_run=True)
+        self.assertTrue(result["dry_run"])
+
+    def test_menu_does_not_wrap_run_cdt_round(self):
+        source = (ROOT / "src" / "cdt_menu.py").read_text(encoding="utf-8")
+        for line in source.splitlines():
+            if "run_cdt_round" in line:
+                self.assertNotIn("cycle_lock", line)
+
+
 if __name__ == "__main__":
     unittest.main()

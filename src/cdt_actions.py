@@ -736,15 +736,18 @@ def _sync_domains_locked(guard):
 
 
 def run_round(guard, dry_run=False):
-    with guard.cycle_lock() as locked:
-        if not locked:
-            raise CdtActionError("检测任务正在运行，请稍后", 409)
-        try:
-            result = guard.run_cdt_round(dry_run=dry_run, force=True)
-        except Exception as exc:
-            raise CdtActionError(guard.compact_error(exc), 502)
+    """Manual scheduling round.
+
+    ``run_cdt_round`` already serialises through the cycle lock, so this must
+    not take it again: the lock is non-reentrant and a nested acquisition
+    always fails, which surfaced as a 500 on ``/api/cdt/run``.
+    """
+    try:
+        result = guard.run_cdt_round(dry_run=dry_run, force=True)
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
     if result is None:
-        raise CdtActionError("CDT 调度未启用", 409)
+        raise CdtActionError("CDT 调度未启用或未到检查间隔", 409)
     return result
 
 

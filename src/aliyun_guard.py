@@ -2650,13 +2650,15 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
         )
     # ``no_notify`` only suppresses outbound messages; the scheduling round
     # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
-    # silently skip every DNS/switch decision.
+    # silently skip every DNS/switch decision. The cycle lock is already held
+    # here, so call the panel layer directly instead of re-entering the lock.
     try:
-        run_cdt_round(
+        run_cdt_round_locked(
             config,
             started_at=started_at,
             dry_run=dry_run,
             notify_events=not no_notify,
+            force=True,
         )
     except Exception as exc:
         LOGGER.error(
@@ -2725,7 +2727,30 @@ def cdt_interval_due(config, state, now=None, force=False):
 
 
 def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
-    """Refresh accounts, reconcile groups, execute actions, sync DDNS."""
+    """Refresh accounts, reconcile groups, execute actions, sync DDNS.
+
+    This is the single place that takes the cycle lock for flow scheduling, so
+    callers (web, bot, CLI) must not wrap it again.
+    """
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    with cycle_lock() as locked:
+        if not locked:
+            LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
+            return None
+        return run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=notify_events,
+            force=force,
+        )
+
+
+def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Scheduling body; the caller must already hold the cycle lock."""
     config = config or load_config()
     cdt = cdt_engine.cdt_config(config)
     if not cdt.get("enabled"):

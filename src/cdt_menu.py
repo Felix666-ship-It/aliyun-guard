@@ -343,23 +343,17 @@ def cdt_menu(guard_module):
                     cdt_actions.delete_domain(guard, index)
                     _say("已删除。")
             elif raw == "12":
-                with guard.cycle_lock() as locked:
-                    if not locked:
-                        _say("检测任务正在运行，请稍后。")
-                    else:
-                        result = guard.run_cdt_round(force=True)
-                        _say(result["summary"] if result else "CDT 调度未启用。")
+                # run_cdt_round takes the cycle lock itself; wrapping it would
+                # deadlock the non-reentrant lock.
+                result = guard.run_cdt_round(force=True)
+                _say(result["summary"] if result else "CDT 调度未启用或正在运行。")
             elif raw == "13":
-                with guard.cycle_lock() as locked:
-                    if not locked:
-                        _say("检测任务正在运行，请稍后。")
-                    else:
-                        result = guard.run_cdt_round(dry_run=True, force=True)
-                        if not result:
-                            _say("CDT 调度未启用。")
-                        else:
-                            for action in (result.get("plan") or {}).get("actions") or []:
-                                _say("· {} {}".format(action["kind"], action["detail"]))
+                result = guard.run_cdt_round(dry_run=True, force=True)
+                if not result:
+                    _say("CDT 调度未启用或正在运行。")
+                else:
+                    for action in (result.get("plan") or {}).get("actions") or []:
+                        _say("· {} {}".format(action["kind"], action["detail"]))
             elif raw == "14":
                 report = cdt_actions.refresh_accounts(guard)
                 _say(
