@@ -7789,16 +7789,19 @@ class RpcClient:
         if str(currency).upper() == "CNY":
             domains = [BSS_DOMAIN, BSS_DOMAIN_INTL]
         cost = None
+        last_error = None
         for action in ("DescribeInstanceBill", "QueryBillOverview"):
             for domain in domains:
                 try:
                     data = self.call(
                         domain, BSS_VERSION, action, {"BillingCycle": cycle}, region=""
                     )
-                except AliyunRpcError:
+                except AliyunRpcError as exc:
+                    last_error = exc
                     continue
                 container = (data or {}).get("Data")
                 if not isinstance(container, dict):
+                    last_error = AliyunRpcError("BSS 返回缺少 Data 字段")
                     continue
                 items = container.get("Items")
                 if isinstance(items, dict):
@@ -7816,7 +7819,8 @@ class RpcClient:
             if cost is not None:
                 break
         if cost is None:
-            raise AliyunRpcError("BSS 账单查询失败")
+            detail = brief_error(last_error) if last_error is not None else "无可用账单接口"
+            raise AliyunRpcError("BSS 账单查询失败：{}".format(detail))
         result = {
             "cost": round(cost, 6),
             "currency": str(currency).upper(),
@@ -18534,7 +18538,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "ea147fb002c4f58a640fefb03a3f5aa5022641a53c4e468ac8057cf667b010b2"
+LOCAL_RELEASE_ID = "e4cf18925352a15fb728a0a27976f5ef8127fc9116540fc53ddb365bee57fb93"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

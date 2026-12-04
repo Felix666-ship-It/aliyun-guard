@@ -399,16 +399,19 @@ class RpcClient:
         if str(currency).upper() == "CNY":
             domains = [BSS_DOMAIN, BSS_DOMAIN_INTL]
         cost = None
+        last_error = None
         for action in ("DescribeInstanceBill", "QueryBillOverview"):
             for domain in domains:
                 try:
                     data = self.call(
                         domain, BSS_VERSION, action, {"BillingCycle": cycle}, region=""
                     )
-                except AliyunRpcError:
+                except AliyunRpcError as exc:
+                    last_error = exc
                     continue
                 container = (data or {}).get("Data")
                 if not isinstance(container, dict):
+                    last_error = AliyunRpcError("BSS 返回缺少 Data 字段")
                     continue
                 items = container.get("Items")
                 if isinstance(items, dict):
@@ -426,7 +429,8 @@ class RpcClient:
             if cost is not None:
                 break
         if cost is None:
-            raise AliyunRpcError("BSS 账单查询失败")
+            detail = brief_error(last_error) if last_error is not None else "无可用账单接口"
+            raise AliyunRpcError("BSS 账单查询失败：{}".format(detail))
         result = {
             "cost": round(cost, 6),
             "currency": str(currency).upper(),
