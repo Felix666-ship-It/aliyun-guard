@@ -198,6 +198,8 @@
     .input-icon:hover { color: var(--brand); background: var(--brand-soft); }
     .check-row { min-height: 42px; display: flex; align-items: center; gap: 10px; color: var(--ink-soft); font-weight: 550; }
     .check-row input { width: 18px; min-height: 18px; margin: 0; accent-color: var(--brand); }
+    .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 2px 14px; }
+    .check-grid .check-row { min-height: 34px; font-weight: 500; }
     .switch { position: relative; width: 44px; height: 25px; flex: 0 0 44px; }
     .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
     .switch span { position: absolute; inset: 0; background: var(--line-strong); border-radius: var(--pill); transition: .18s ease; }
@@ -916,6 +918,7 @@
       </div>
       <nav class="nav-list" aria-label="控制台视图">
         <button class="nav-item active" data-tab="dashboard" type="button"><span data-icon="layout-dashboard"></span>实例总览</button>
+        <button class="nav-item" data-tab="cdt" type="button"><span data-icon="gauge"></span>流量调度</button>
         <button class="nav-item" data-tab="telegram" type="button"><span data-icon="send"></span>Telegram</button>
         <button class="nav-item" data-tab="logs" type="button"><span data-icon="terminal"></span>运行日志</button>
         <button class="nav-item" data-tab="settings" type="button"><span data-icon="settings"></span>设置</button>
@@ -958,6 +961,84 @@
         </div>
         <div id="notice" class="notice" hidden><span data-icon="triangle-alert"></span><span id="noticeText"></span></div>
         <div id="instances" class="instances"></div>
+      </section>
+
+      <section id="cdtTab" class="tab-panel" hidden>
+        <div class="section-heading">
+          <div><h1>流量调度</h1><p id="cdtSummary">多账号 CDT 流量池 · 分组切换 · Cloudflare DDNS</p></div>
+          <div class="section-actions">
+            <button id="cdtDryRunButton" class="button secondary" type="button"><span data-icon="flask-conical"></span><span class="optional-label">演练调度</span></button>
+            <button id="cdtRunButton" class="button primary" type="button"><span data-icon="play"></span>立即调度</button>
+            <button id="cdtRefreshButton" class="button secondary" type="button"><span data-icon="refresh-cw"></span><span class="optional-label">刷新数据</span></button>
+            <button id="cdtSyncDnsButton" class="button secondary" type="button"><span data-icon="send"></span><span class="optional-label">同步 DNS</span></button>
+            <button id="cdtReportButton" class="button secondary" type="button"><span data-icon="calendar-clock"></span><span class="optional-label">发送日报</span></button>
+          </div>
+        </div>
+        <div class="stat-band">
+          <div class="stat"><div class="stat-icon tone-neutral" data-icon="server"></div><div><div class="stat-label">账号</div><div class="stat-value" id="cdtSummaryAccounts">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-ok" data-icon="activity"></div><div><div class="stat-label">可分配</div><div class="stat-value" id="cdtSummaryPool">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-warn" data-icon="triangle-alert"></div><div><div class="stat-label">已踢出</div><div class="stat-value" id="cdtSummaryEvicted">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-neutral" data-icon="server"></div><div><div class="stat-label">分组 / 域名</div><div class="stat-value" id="cdtSummaryGroups">0 / 0</div></div></div>
+        </div>
+        <div id="cdtNotice" class="notice" hidden><span data-icon="triangle-alert"></span><span id="cdtNoticeText"></span></div>
+
+        <div class="panel-grid">
+          <details class="panel" id="panelCdtSettings" open>
+            <summary class="panel-head" title="展开或收起调度规则"><div><h2>调度规则</h2><p>组内字段留空时跟随全局</p></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <form id="cdtSettingsForm">
+            <div class="panel-body form-grid">
+              <label class="check-row wide"><input id="cdtEnabled" type="checkbox">启用 CDT 流量调度</label>
+              <div class="field"><label for="cdtSwitchMode">全局切换模式</label><select id="cdtSwitchMode"><option value="both">定时 + 负载均衡</option><option value="time">定时轮巡</option><option value="load_balance">负载均衡</option><option value="dynamic">动态切换</option></select></div>
+              <div class="field"><label for="cdtQuotaGb">默认月度额度（GB）</label><input id="cdtQuotaGb" type="number" min="1" step="1" required></div>
+              <div class="field"><label for="cdtProtection">保护阈值（%）</label><input id="cdtProtection" type="number" min="1" max="100" step="0.5" required></div>
+              <div class="field"><label for="cdtDiffMode">差值判定</label><select id="cdtDiffMode"><option value="percent">按百分比</option><option value="gb">按 GB</option></select></div>
+              <div class="field"><label for="cdtDiffPct">差值阈值（%）</label><input id="cdtDiffPct" type="number" min="0" step="0.5" required></div>
+              <div class="field"><label for="cdtDiffGb">差值阈值（GB）</label><input id="cdtDiffGb" type="number" min="0" step="0.5" required></div>
+              <div class="field"><label for="cdtExclusion">超阈值动作</label><select id="cdtExclusion"><option value="none">只踢出，不停机</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+              <div class="field"><label for="cdtIdle">闲时动作</label><select id="cdtIdle"><option value="none">不处理</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+              <div class="field"><label for="cdtIntervalHours">间隔切换（小时）</label><input id="cdtIntervalHours" type="number" min="0" max="24" required></div>
+              <div class="field"><label for="cdtCustomMinutes">自定义间隔（分钟）</label><input id="cdtCustomMinutes" type="number" min="0" max="1440" required></div>
+              <div class="field"><label for="cdtStartTime">间隔起点</label><input id="cdtStartTime" type="time" step="1"></div>
+              <div class="field"><label for="cdtFixedTime">每天固定切换</label><input id="cdtFixedTime" type="time"></div>
+              <div class="field"><label for="cdtTimeMode">按时间切换方式</label><select id="cdtTimeMode"><option value="">自动</option><option value="interval">间隔</option><option value="fixed_time">固定时刻</option><option value="off">关闭</option></select></div>
+              <div class="field"><label for="cdtDynamicMinutes">动态模式间隔（分钟）</label><input id="cdtDynamicMinutes" type="number" min="30" max="1440" required></div>
+              <div class="field"><label for="cdtFallback">备用地址</label><input id="cdtFallback" autocomplete="off" required></div>
+              <div class="field"><label for="cdtRecovery">用量回落动作</label><select id="cdtRecovery"><option value="start">自动拉起</option><option value="keep_stopped">保持停机</option></select></div>
+              <div class="field"><label for="cdtReportTime">每日报告时间</label><input id="cdtReportTime" type="time" required></div>
+              <div class="field"><label for="cdtCheckMinutes">调度检查间隔（分钟）</label><input id="cdtCheckMinutes" type="number" min="1" max="1440" required></div>
+            </div>
+            <div class="panel-body form-grid">
+              <div class="field wide"><label for="cdtCfToken">Cloudflare API Token</label><input id="cdtCfToken" type="password" autocomplete="off" placeholder="已保存，留空不修改"><div class="muted small">需要 Zone.DNS 编辑权限；Token 只保存在权限 600 的配置文件中</div></div>
+              <div class="field"><label for="cdtCfZone">默认 Zone</label><input id="cdtCfZone" autocomplete="off" placeholder="example.com"></div>
+              <div class="field"><label for="cdtCfEmail">账户邮箱</label><input id="cdtCfEmail" autocomplete="off" placeholder="可选"></div>
+              <label class="check-row"><input id="cdtReportEnabled" type="checkbox">启用每日报告</label>
+              <label class="check-row"><input id="cdtNotifyAlarm" type="checkbox">80% 阈值告警</label>
+              <label class="check-row"><input id="cdtNotifyGroup" type="checkbox">分组切换通知</label>
+              <label class="check-row"><input id="cdtNotifyEip" type="checkbox">更换 EIP 通知</label>
+            </div>
+            <div class="panel-actions"><button class="button primary" type="submit"><span data-icon="save"></span>保存调度规则</button></div>
+            </form>
+          </details>
+        </div>
+
+        <details class="panel full" id="panelCdtAccounts" open>
+          <summary class="panel-head" title="展开或收起账号"><div><h2>账号实例</h2><p>同一 AccessKey 下多台实例共用 CDT 流量，可分别设阈值</p></div><div class="panel-head-meta"><strong id="cdtAccountCount">0 个账号</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+          <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddAccountButton" class="button primary" type="button"><span data-icon="plus"></span>添加账号</button></div>
+          <div id="cdtAccounts" class="node-list"></div>
+        </details>
+
+        <div class="panel-grid">
+          <details class="panel" id="panelCdtGroups" open>
+            <summary class="panel-head" title="展开或收起分组"><div><h2>分组</h2><p>1 个分组 = 1 个 IP 池 + 最多 1 个域名</p></div><div class="panel-head-meta"><strong id="cdtGroupCount">0 个分组</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddGroupButton" class="button secondary" type="button"><span data-icon="plus"></span>新建分组</button></div>
+            <div id="cdtGroups" class="node-list"></div>
+          </details>
+          <details class="panel" id="panelCdtDomains" open>
+            <summary class="panel-head" title="展开或收起域名"><div><h2>域名与 DDNS</h2><p>Cloudflare Zone + 记录，IP 不变不发请求</p></div><div class="panel-head-meta"><strong id="cdtDomainCount">0 个域名</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddDomainButton" class="button secondary" type="button"><span data-icon="plus"></span>添加域名</button></div>
+            <div id="cdtDomains" class="node-list"></div>
+          </details>
+        </div>
       </section>
 
       <section id="telegramTab" class="tab-panel" hidden>
@@ -1228,6 +1309,83 @@
         <div id="discoveryList" class="node-list"></div>
       </div>
       <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button id="scanInstancesButton" class="button secondary" type="button"><span data-icon="search"></span>扫描实例</button><button id="importInstancesButton" class="button primary" type="submit" disabled><span data-icon="plus"></span>导入所选</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtAccountDialog" class="wide-dialog">
+    <form id="cdtAccountForm">
+      <div class="dialog-head"><h2 id="cdtAccountDialogTitle">添加账号</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field"><label for="cdtAccName">名称</label><input id="cdtAccName" required></div>
+          <div class="field"><label for="cdtAccRegion">Region</label><input id="cdtAccRegion" placeholder="cn-hongkong" required></div>
+          <div class="field"><label for="cdtAccInstance">实例 ID</label><input id="cdtAccInstance" placeholder="i-xxxxxxxx" required></div>
+          <div class="field"><label for="cdtAccSite">账单站点</label><select id="cdtAccSite"><option value="global">国际站</option><option value="cn">中国站</option></select></div>
+          <div class="field wide"><label for="cdtAccAk">AccessKey ID</label><input id="cdtAccAk" autocomplete="off" required></div>
+          <div class="field wide"><label for="cdtAccSk">AccessKey Secret</label><input id="cdtAccSk" type="password" autocomplete="off" placeholder="留空保留原值"><div class="muted small">用 RAM 子账号，只需 ECS/VPC/CDT 只读与开关机权限</div></div>
+          <div class="field"><label for="cdtAccQuota">月度额度（GB）</label><input id="cdtAccQuota" type="number" min="1" step="1" required></div>
+          <div class="field"><label for="cdtAccPriority">优先级</label><input id="cdtAccPriority" type="number" min="0" step="1"></div>
+          <div class="field"><label for="cdtAccProtection">保护阈值（%）</label><input id="cdtAccProtection" type="number" min="1" max="100" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccDiffPct">差值阈值（%）</label><input id="cdtAccDiffPct" type="number" min="0" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccDiffGb">差值阈值（GB）</label><input id="cdtAccDiffGb" type="number" min="0" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccExclusion">超阈值动作</label><select id="cdtAccExclusion"><option value="">跟随全局</option><option value="none">只踢出</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <div class="field"><label for="cdtAccRecovery">用量回落</label><select id="cdtAccRecovery"><option value="">跟随全局</option><option value="start">自动拉起</option><option value="keep_stopped">保持停机</option></select></div>
+          <div class="field"><label for="cdtAccOn">每日开机</label><input id="cdtAccOn" type="time"></div>
+          <div class="field"><label for="cdtAccOff">每日关机</label><input id="cdtAccOff" type="time"></div>
+          <div class="field wide"><label>加入分组</label><div id="cdtAccGroups" class="check-grid"></div></div>
+          <label class="check-row"><input id="cdtAccDdns" type="checkbox" checked>参与 DDNS 分配池</label>
+          <label class="check-row"><input id="cdtAccDaily" type="checkbox">启用每日开关机窗口</label>
+          <label class="check-row"><input id="cdtAccBilling" type="checkbox" checked>查询 BSS 账单</label>
+        </div>
+        <div id="cdtAccountResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存账号</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtGroupDialog">
+    <form id="cdtGroupForm">
+      <div class="dialog-head"><h2 id="cdtGroupDialogTitle">新建分组</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field wide"><label for="cdtGroupName">分组名称</label><input id="cdtGroupName" required></div>
+          <div class="field"><label for="cdtGroupMode">切换模式</label><select id="cdtGroupMode"><option value="">跟随全局</option><option value="time">定时轮巡</option><option value="load_balance">负载均衡</option><option value="dynamic">动态切换</option></select></div>
+          <div class="field"><label for="cdtGroupIntervalHours">间隔（小时）</label><input id="cdtGroupIntervalHours" type="number" min="0" max="24"></div>
+          <div class="field"><label for="cdtGroupCustomMinutes">自定义间隔（分钟）</label><input id="cdtGroupCustomMinutes" type="number" min="0" max="1440"></div>
+          <div class="field"><label for="cdtGroupStartTime">间隔起点</label><input id="cdtGroupStartTime" type="time" step="1"></div>
+          <div class="field"><label for="cdtGroupFixedTime">每天固定切换</label><input id="cdtGroupFixedTime" type="time"></div>
+          <div class="field"><label for="cdtGroupTimeMode">按时间切换方式</label><select id="cdtGroupTimeMode"><option value="">跟随</option><option value="interval">间隔</option><option value="fixed_time">固定时刻</option><option value="off">关闭</option></select></div>
+          <div class="field"><label for="cdtGroupDynamic">动态间隔（分钟）</label><input id="cdtGroupDynamic" type="number" min="30" max="1440"></div>
+          <div class="field"><label for="cdtGroupDiffMode">差值判定</label><select id="cdtGroupDiffMode"><option value="">跟随全局</option><option value="percent">按百分比</option><option value="gb">按 GB</option></select></div>
+          <div class="field"><label for="cdtGroupDiffPct">差值（%）</label><input id="cdtGroupDiffPct" type="number" min="0" step="0.5"></div>
+          <div class="field"><label for="cdtGroupDiffGb">差值（GB）</label><input id="cdtGroupDiffGb" type="number" min="0" step="0.5"></div>
+          <div class="field"><label for="cdtGroupExclusion">超阈值动作</label><select id="cdtGroupExclusion"><option value="">跟随全局</option><option value="none">只踢出</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <div class="field"><label for="cdtGroupIdle">闲时动作</label><select id="cdtGroupIdle"><option value="">跟随全局</option><option value="none">不处理</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <label class="check-row wide"><input id="cdtGroupPaused" type="checkbox">暂停该分组（域名指向 0.0.0.0）</label>
+        </div>
+        <div id="cdtGroupResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存分组</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtDomainDialog">
+    <form id="cdtDomainForm">
+      <div class="dialog-head"><h2 id="cdtDomainDialogTitle">添加域名</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field wide"><label for="cdtDomName">域名</label><input id="cdtDomName" placeholder="hk.example.com" required></div>
+          <div class="field"><label for="cdtDomZone">Cloudflare Zone</label><input id="cdtDomZone" placeholder="留空自动推导"></div>
+          <div class="field"><label for="cdtDomGroup">所属分组</label><select id="cdtDomGroup"><option value="">不分组</option></select></div>
+          <div class="field"><label for="cdtDomType">记录类型</label><select id="cdtDomType"><option value="A">A</option><option value="AAAA">AAAA</option><option value="CNAME">CNAME</option></select></div>
+          <div class="field"><label for="cdtDomTtl">TTL（1=自动）</label><input id="cdtDomTtl" type="number" min="1" max="86400" value="1"></div>
+          <div class="field"><label for="cdtDomPriority">优先级</label><input id="cdtDomPriority" type="number" min="0" value="0"></div>
+          <label class="check-row"><input id="cdtDomProxied" type="checkbox">启用 Cloudflare 代理</label>
+          <label class="check-row"><input id="cdtDomEnabled" type="checkbox" checked>启用该域名</label>
+        </div>
+        <div id="cdtDomainResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存域名</button></div>
     </form>
   </dialog>
 
@@ -1843,6 +2001,7 @@
       document.querySelectorAll(".nav-item").forEach(x => x.classList.toggle("active", x === button));
       document.querySelectorAll(".tab-panel").forEach(x => x.hidden = x.id !== `${button.dataset.tab}Tab`);
       if (button.dataset.tab === "logs") loadLogs();
+      if (button.dataset.tab === "cdt") loadCdt();
       if (["telegram", "settings", "system"].includes(button.dataset.tab)) loadManagement(false);
     }));
 
@@ -2410,6 +2569,475 @@
       if (!confirmed) return;
       try { await api("/api/service/restart", { method: "POST", body: {} }); toast("后台服务重启已安排"); }
       catch (error) { toast(error.message, true); }
+    });
+
+    // ---------- CDT flow scheduling ----------
+    const cdtState = { data: null, accountIndex: null, groupIndex: null, domainIndex: null };
+
+    const CDT_MODES = { both: "定时 + 负载均衡", time: "定时轮巡", load_balance: "负载均衡", dynamic: "动态切换" };
+    const BILLING_SITES = { global: "国际站", cn: "中国站" };
+
+    function cdtActionLabel(value) {
+      return { none: "只踢出", stop: "停机", stop_charging: "节省停机" }[value] || "只踢出";
+    }
+
+    function cdtStatusBadge(status) {
+      const map = { Running: ["运行中", ""], Stopped: ["已停机", "stopped"], Starting: ["启动中", "transition"], Stopping: ["停止中", "transition"], Pending: ["创建中", "transition"] };
+      const [label, cls] = map[status] || ["未知", "unknown"];
+      return `<span class="status-badge ${cls}"><span class="dot ${cls === "stopped" ? "bad" : ""}"></span>${label}</span>`;
+    }
+
+    function cdtAccountRow(account) {
+      const percent = account.traffic_percent === null ? 0 : Math.max(0, Math.min(100, account.traffic_percent));
+      const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
+      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : `${fmtNum(account.billing_cost)} ${esc(account.billing_currency || "")}`;
+      const groups = (account.group_ids || []).join("、") || "未分组";
+      const isEcs = String(account.instance_id || "").startsWith("i-");
+      return `<div class="node-row" data-cdt-account="${account.id}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(account.name)} ${cdtStatusBadge(account.status)}</div>
+          <div class="muted small">${esc(account.region)} · ${esc(account.instance_id)} · ${esc(groups)} · ${esc(BILLING_SITES[account.site] || account.site)}</div>
+          <div class="muted small">流量 ${fmtNum(account.traffic_gb)} / ${fmtNum(account.quota_gb, 0)} GB · 账单 ${bill} · IP ${esc(account.public_ip || "无")}${account.ddns_enabled ? "" : " · 不参与 DDNS"}</div>
+          <div class="progress" style="margin-top:6px"><span class="${barClass}" style="width:${percent}%"></span></div>
+        </div>
+        <div class="node-actions" style="flex-direction:column;align-items:flex-end">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            <button class="button small secondary" type="button" data-cdt-account-action="probe">探测</button>
+            <button class="button small secondary" type="button" data-cdt-account-action="edit">编辑</button>
+            ${isEcs ? '<button class="button small warning" type="button" data-cdt-account-action="eip">换 EIP</button>' : ""}
+            <button class="button small danger" type="button" data-cdt-account-action="delete">删除</button>
+          </div>
+          <div class="muted small">阈值 ${account.protection_threshold_pct ? esc(fmtNum(account.protection_threshold_pct, 0)) + "%" : "跟随"} · 动作 ${cdtActionLabel(account.exclusion_action || "none")}</div>
+        </div>
+      </div>`;
+    }
+
+    function cdtGroupRow(group) {
+      const mode = group.switch_mode ? CDT_MODES[group.switch_mode] || group.switch_mode : "跟随全局";
+      const interval = group.custom_interval_minutes ? `${group.custom_interval_minutes} 分钟` : group.interval_hours ? `${group.interval_hours} 小时` : "跟随";
+      return `<div class="node-row" data-cdt-group="${group.index}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(group.name)} ${group.paused ? '<span class="status-badge stopped">已暂停</span>' : ""}</div>
+          <div class="muted small">${mode} · 间隔 ${interval} · 固定切换 ${esc(group.fixed_switch_time || "未设置")}</div>
+        </div>
+        <div class="node-actions">
+          <button class="button small secondary" type="button" data-cdt-group-action="pause">${group.paused ? "恢复" : "暂停"}</button>
+          <button class="button small secondary" type="button" data-cdt-group-action="edit">编辑</button>
+          <button class="button small danger" type="button" data-cdt-group-action="delete">删除</button>
+        </div>
+      </div>`;
+    }
+
+    function cdtDomainRow(domain, accounts) {
+      const account = accounts.find(item => item.id === domain.current_account_id);
+      const badges = [];
+      if (!domain.enabled) badges.push("已停用");
+      if (domain.fallback_active) badges.push("备用地址");
+      if (domain.proxied) badges.push("CF 代理");
+      return `<div class="node-row" data-cdt-domain="${domain.index}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(domain.name)} ${badges.map(b => `<span class="status-badge">${esc(b)}</span>`).join(" ")}</div>
+          <div class="muted small">${esc(domain.record_type)} · 分组 ${esc(domain.group || "未分组")} · TTL ${domain.ttl} · 优先级 ${domain.priority}</div>
+          <div class="muted small">当前指向：${esc(account ? account.name : "未分配")} · ${esc(domain.current_ip || "无 IP")}</div>
+        </div>
+        <div class="node-actions">
+          <button class="button small secondary" type="button" data-cdt-domain-action="assign">指定实例</button>
+          <button class="button small secondary" type="button" data-cdt-domain-action="edit">编辑</button>
+          <button class="button small danger" type="button" data-cdt-domain-action="delete">删除</button>
+        </div>
+      </div>`;
+    }
+
+    function renderCdt(data) {
+      cdtState.data = data;
+      const accounts = data.accounts || [], groups = data.groups || [], domains = data.domains || [];
+      const evicted = new Set(data.state.evicted_ids || []);
+      $("cdtSummaryAccounts").textContent = accounts.length;
+      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || data.settings.protection_threshold_pct) && !evicted.has(item.id)).length;
+      $("cdtSummaryEvicted").textContent = evicted.size;
+      $("cdtSummaryGroups").textContent = `${groups.length} / ${domains.length}`;
+      $("cdtSummary").textContent = data.state.last_planned_at ? `上次调度 ${fmtDate(data.state.last_planned_at)} · ${data.state.last_summary || ""}` : "尚未执行调度";
+      const notices = [];
+      notices.push(data.enabled ? "调度已启用" : "调度未启用（仅监控，不开关机、不切 DNS）");
+      (data.state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
+      $("cdtNotice").hidden = !notices.length;
+      $("cdtNoticeText").textContent = notices.join("；");
+
+      const settings = data.settings;
+      $("cdtEnabled").checked = settings.enabled === undefined ? data.enabled : data.enabled;
+      $("cdtSwitchMode").value = settings.switch_mode;
+      $("cdtQuotaGb").value = settings.quota_gb;
+      $("cdtProtection").value = settings.protection_threshold_pct;
+      $("cdtDiffMode").value = settings.switch_diff_mode;
+      $("cdtDiffPct").value = settings.switch_diff_pct;
+      $("cdtDiffGb").value = settings.switch_diff_gb;
+      $("cdtExclusion").value = settings.exclusion_action;
+      $("cdtIdle").value = settings.idle_action;
+      $("cdtIntervalHours").value = settings.interval_hours;
+      $("cdtCustomMinutes").value = settings.custom_interval_minutes;
+      $("cdtStartTime").value = (settings.interval_start_time || "00:00:00").slice(0, 8);
+      $("cdtFixedTime").value = settings.fixed_switch_time || "";
+      $("cdtTimeMode").value = settings.time_switch_mode || "";
+      $("cdtDynamicMinutes").value = settings.dynamic_interval_minutes;
+      $("cdtFallback").value = settings.fallback_address;
+      $("cdtRecovery").value = settings.threshold_recovery_action;
+      $("cdtReportTime").value = settings.daily_report_time || "00:00";
+      $("cdtCheckMinutes").value = settings.check_interval_minutes;
+      $("cdtCfToken").value = "";
+      $("cdtCfToken").placeholder = settings.cloudflare_configured ? "已保存，留空不修改" : "尚未配置，请输入 API Token";
+      $("cdtCfZone").value = settings.cloudflare_zone || "";
+      $("cdtCfEmail").value = settings.cloudflare_email || "";
+      $("cdtReportEnabled").checked = settings.daily_report_enabled;
+      $("cdtNotifyAlarm").checked = settings.notify_threshold_alarm;
+      $("cdtNotifyGroup").checked = settings.notify_group_change;
+      $("cdtNotifyEip").checked = settings.notify_eip_replace;
+
+      $("cdtAccountCount").textContent = `${accounts.length} 个账号`;
+      $("cdtAccounts").innerHTML = accounts.length ? accounts.map(cdtAccountRow).join("") : '<div class="node-row muted">尚未添加账号</div>';
+      $("cdtGroupCount").textContent = `${groups.length} 个分组`;
+      $("cdtGroups").innerHTML = groups.length ? groups.map(cdtGroupRow).join("") : '<div class="node-row muted">尚未创建分组</div>';
+      $("cdtDomainCount").textContent = `${domains.length} 个域名`;
+      $("cdtDomains").innerHTML = domains.length ? domains.map(item => cdtDomainRow(item, accounts)).join("") : '<div class="node-row muted">尚未添加域名</div>';
+    }
+
+    async function loadCdt(showErrors = true) {
+      try { renderCdt(await api("/api/cdt")); }
+      catch (error) { if (showErrors) toast(error.message, true); }
+    }
+
+    function cdtSettingsPayload() {
+      return {
+        enabled: $("cdtEnabled").checked,
+        switch_mode: $("cdtSwitchMode").value,
+        quota_gb: Number($("cdtQuotaGb").value),
+        protection_threshold_pct: Number($("cdtProtection").value),
+        switch_diff_mode: $("cdtDiffMode").value,
+        switch_diff_pct: Number($("cdtDiffPct").value),
+        switch_diff_gb: Number($("cdtDiffGb").value),
+        exclusion_action: $("cdtExclusion").value,
+        idle_action: $("cdtIdle").value,
+        interval_hours: Number($("cdtIntervalHours").value),
+        custom_interval_minutes: Number($("cdtCustomMinutes").value),
+        interval_start_time: $("cdtStartTime").value || "00:00:00",
+        fixed_switch_time: $("cdtFixedTime").value || "",
+        time_switch_mode: $("cdtTimeMode").value,
+        dynamic_interval_minutes: Number($("cdtDynamicMinutes").value),
+        fallback_address: $("cdtFallback").value.trim(),
+        threshold_recovery_action: $("cdtRecovery").value,
+        daily_report_time: $("cdtReportTime").value,
+        check_interval_minutes: Number($("cdtCheckMinutes").value),
+        cloudflare_token: $("cdtCfToken").value,
+        cloudflare_zone: $("cdtCfZone").value.trim(),
+        cloudflare_email: $("cdtCfEmail").value.trim(),
+        daily_report_enabled: $("cdtReportEnabled").checked,
+        notify_threshold_alarm: $("cdtNotifyAlarm").checked,
+        notify_group_change: $("cdtNotifyGroup").checked,
+        notify_eip_replace: $("cdtNotifyEip").checked,
+      };
+    }
+
+    $("cdtSettingsForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const submit = event.currentTarget.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      try { await api("/api/cdt/settings", { method: "POST", body: cdtSettingsPayload() }); toast("调度规则已保存"); $("cdtCfToken").value = ""; await loadCdt(); }
+      catch (error) { toast(error.message, true); }
+      finally { submit.disabled = false; }
+    });
+
+    async function runCdt(dryRun) {
+      const button = dryRun ? $("cdtDryRunButton") : $("cdtRunButton");
+      button.disabled = true;
+      try {
+        const data = await api("/api/cdt/run", { method: "POST", body: { dry_run: dryRun } });
+        const result = data.result || {};
+        const execution = result.execution || {};
+        toast(`${dryRun ? "演练完成" : "调度完成"}：动作 ${(execution.executed || []).length} 条，失败 ${(execution.failed || []).length} 条`);
+        await loadCdt(false);
+      } catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    }
+    $("cdtRunButton").addEventListener("click", () => runCdt(false));
+    $("cdtDryRunButton").addEventListener("click", () => runCdt(true));
+    $("cdtRefreshButton").addEventListener("click", async () => {
+      const button = $("cdtRefreshButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/refresh", { method: "POST", body: {} }); toast(`刷新完成，错误 ${(data.result.errors || []).length} 条`); await loadCdt(false); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+    $("cdtSyncDnsButton").addEventListener("click", async () => {
+      const button = $("cdtSyncDnsButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/dns/sync", { method: "POST", body: {} }); const items = data.result.results || []; toast(`DNS 同步完成：${items.length} 个域名`); await loadCdt(false); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+    $("cdtReportButton").addEventListener("click", async () => {
+      const button = $("cdtReportButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/report/send", { method: "POST", body: {} }); toast(`日报已发送（${data.result.chunks} 条消息）`); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+
+    function cdtGroupOptions(selected) {
+      const groups = (cdtState.data?.groups || []);
+      return groups.map(group => `<option value="${esc(group.name)}" ${group.name === selected ? "selected" : ""}>${esc(group.name)}</option>`).join("");
+    }
+
+    function openCdtAccountDialog(index) {
+      const accounts = cdtState.data?.accounts || [];
+      const account = index === null ? null : accounts[index];
+      cdtState.accountIndex = index;
+      $("cdtAccountDialogTitle").textContent = account ? "编辑账号" : "添加账号";
+      $("cdtAccName").value = account?.name || "";
+      $("cdtAccRegion").value = account?.region || "cn-hongkong";
+      $("cdtAccInstance").value = account?.instance_id || "";
+      $("cdtAccSite").value = account?.site || "global";
+      $("cdtAccAk").value = "";
+      $("cdtAccAk").placeholder = account?.access_key_configured ? "已保存，留空不修改" : "LTAI...";
+      $("cdtAccSk").value = "";
+      $("cdtAccQuota").value = account?.quota_gb || 200;
+      $("cdtAccPriority").value = account?.priority ?? 0;
+      $("cdtAccProtection").value = account?.protection_threshold_pct ?? "";
+      $("cdtAccDiffPct").value = account?.switch_diff_pct ?? "";
+      $("cdtAccDiffGb").value = account?.switch_diff_gb ?? "";
+      $("cdtAccExclusion").value = account?.exclusion_action || "";
+      $("cdtAccRecovery").value = account?.recovery_action || "";
+      $("cdtAccOn").value = account?.daily_on_time || "08:00";
+      $("cdtAccOff").value = account?.daily_off_time || "20:00";
+      $("cdtAccDdns").checked = account?.ddns_enabled !== false;
+      $("cdtAccDaily").checked = Boolean(account?.daily_schedule_enabled);
+      $("cdtAccBilling").checked = account?.billing_enabled !== false;
+      const groups = cdtState.data?.groups || [];
+      const selected = new Set(account?.group_ids || []);
+      $("cdtAccGroups").innerHTML = groups.length ? groups.map(group => `<label class="check-row"><input type="checkbox" value="${esc(group.name)}" ${selected.has(group.name) ? "checked" : ""}>${esc(group.name)}</label>`).join("") : '<div class="muted small">尚未创建分组</div>';
+      setInlineResult($("cdtAccountResult"), "");
+      $("cdtAccountDialog").showModal();
+    }
+
+    $("cdtAddAccountButton").addEventListener("click", () => openCdtAccountDialog(null));
+    $("cdtAccountForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const body = {
+        name: $("cdtAccName").value.trim(),
+        region: $("cdtAccRegion").value.trim(),
+        instance_id: $("cdtAccInstance").value.trim(),
+        site: $("cdtAccSite").value,
+        access_key_id: $("cdtAccAk").value.trim(),
+        access_key_secret: $("cdtAccSk").value,
+        quota_gb: Number($("cdtAccQuota").value),
+        priority: Number($("cdtAccPriority").value || 0),
+        protection_threshold_pct: $("cdtAccProtection").value === "" ? "" : Number($("cdtAccProtection").value),
+        switch_diff_pct: $("cdtAccDiffPct").value === "" ? "" : Number($("cdtAccDiffPct").value),
+        switch_diff_gb: $("cdtAccDiffGb").value === "" ? "" : Number($("cdtAccDiffGb").value),
+        exclusion_action: $("cdtAccExclusion").value,
+        recovery_action: $("cdtAccRecovery").value,
+        daily_on_time: $("cdtAccOn").value || "08:00",
+        daily_off_time: $("cdtAccOff").value || "20:00",
+        ddns_enabled: $("cdtAccDdns").checked,
+        daily_schedule_enabled: $("cdtAccDaily").checked,
+        billing_enabled: $("cdtAccBilling").checked,
+        group_ids: Array.from($("cdtAccGroups").querySelectorAll("input:checked")).map(input => input.value),
+      };
+      const index = cdtState.accountIndex;
+      const path = index === null ? "/api/cdt/accounts" : `/api/cdt/accounts/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtAccountDialog").close();
+        toast(index === null ? "账号已添加" : "账号已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtAccountResult"), error.message, true); }
+    });
+
+    $("cdtAccounts").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-account-action]");
+      if (!button) return;
+      const row = button.closest("[data-cdt-account]");
+      const id = row.dataset.cdtAccount;
+      const accounts = cdtState.data?.accounts || [];
+      const index = accounts.findIndex(item => item.id === id);
+      const account = accounts[index];
+      if (!account) return;
+      const action = button.dataset.cdtAccountAction;
+      if (action === "edit") { openCdtAccountDialog(index); return; }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除账号", message: `确认删除 ${account.name}？该实例不再参与调度。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/accounts/${index}/delete`, { method: "POST", body: {} }); toast("账号已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "probe") {
+        button.disabled = true;
+        try {
+          const data = await api(`/api/cdt/accounts/${index}/probe`, { method: "POST", body: {} });
+          const result = data.result;
+          toast(`探测完成：${result.instance.status || "未知"} · 流量 ${fmtNum(result.traffic_gb)} GB${result.eip ? ` · EIP ${result.eip.ip}` : ""}`);
+        } catch (error) { toast(error.message, true); }
+        finally { button.disabled = false; }
+        return;
+      }
+      if (action === "eip") {
+        const confirmed = await confirmAction({ title: "更换 EIP", message: `为 ${account.name} 分配新 EIP 并释放旧 IP（${account.public_ip || "无"}）？期间实例公网会短暂中断。`, confirmText: "开始更换", tone: "warning" });
+        if (!confirmed) return;
+        button.disabled = true;
+        toast("正在更换 EIP，可能需要 1-2 分钟");
+        try {
+          const data = await api(`/api/cdt/accounts/${index}/eip`, { method: "POST", body: { account_id: id } });
+          const result = data.result || {};
+          toast(`EIP 已更换：${result.old_ip} → ${result.new_ip}${result.warning ? "（有告警）" : ""}`);
+          await loadCdt(false);
+        } catch (error) { toast(error.message, true); }
+        finally { button.disabled = false; }
+      }
+    });
+
+    function openCdtGroupDialog(index) {
+      const groups = cdtState.data?.groups || [];
+      const group = index === null ? null : groups[index];
+      cdtState.groupIndex = index;
+      $("cdtGroupDialogTitle").textContent = group ? "编辑分组" : "新建分组";
+      $("cdtGroupName").value = group?.name || "";
+      $("cdtGroupMode").value = group?.switch_mode || "";
+      $("cdtGroupIntervalHours").value = group?.interval_hours ?? "";
+      $("cdtGroupCustomMinutes").value = group?.custom_interval_minutes ?? "";
+      $("cdtGroupStartTime").value = (group?.interval_start_time || "").slice(0, 8);
+      $("cdtGroupFixedTime").value = group?.fixed_switch_time || "";
+      $("cdtGroupTimeMode").value = group?.time_switch_mode || "";
+      $("cdtGroupDynamic").value = group?.dynamic_interval_minutes ?? "";
+      $("cdtGroupDiffMode").value = group?.switch_diff_mode || "";
+      $("cdtGroupDiffPct").value = group?.switch_diff_pct ?? "";
+      $("cdtGroupDiffGb").value = group?.switch_diff_gb ?? "";
+      $("cdtGroupExclusion").value = group?.exclusion_action || "";
+      $("cdtGroupIdle").value = group?.idle_action || "";
+      $("cdtGroupPaused").checked = Boolean(group?.paused);
+      setInlineResult($("cdtGroupResult"), "");
+      $("cdtGroupDialog").showModal();
+    }
+
+    $("cdtAddGroupButton").addEventListener("click", () => openCdtGroupDialog(null));
+    $("cdtGroupForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const numberOrNull = id => $(id).value === "" ? null : Number($(id).value);
+      const body = {
+        name: $("cdtGroupName").value.trim(),
+        switch_mode: $("cdtGroupMode").value,
+        interval_hours: numberOrNull("cdtGroupIntervalHours"),
+        custom_interval_minutes: numberOrNull("cdtGroupCustomMinutes"),
+        interval_start_time: $("cdtGroupStartTime").value || "",
+        fixed_switch_time: $("cdtGroupFixedTime").value || "",
+        time_switch_mode: $("cdtGroupTimeMode").value,
+        dynamic_interval_minutes: numberOrNull("cdtGroupDynamic"),
+        switch_diff_mode: $("cdtGroupDiffMode").value,
+        switch_diff_pct: numberOrNull("cdtGroupDiffPct"),
+        switch_diff_gb: numberOrNull("cdtGroupDiffGb"),
+        exclusion_action: $("cdtGroupExclusion").value,
+        idle_action: $("cdtGroupIdle").value,
+        paused: $("cdtGroupPaused").checked,
+      };
+      const index = cdtState.groupIndex;
+      const path = index === null ? "/api/cdt/groups" : `/api/cdt/groups/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtGroupDialog").close();
+        toast(index === null ? "分组已创建" : "分组已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtGroupResult"), error.message, true); }
+    });
+
+    $("cdtGroups").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-group-action]");
+      if (!button) return;
+      const index = Number(button.closest("[data-cdt-group]").dataset.cdtGroup);
+      const action = button.dataset.cdtGroupAction;
+      const group = (cdtState.data?.groups || [])[index];
+      if (!group) return;
+      if (action === "edit") { openCdtGroupDialog(index); return; }
+      if (action === "pause") {
+        try { await api(`/api/cdt/groups/${index}/pause`, { method: "POST", body: { paused: !group.paused } }); toast(group.paused ? "分组已恢复" : "分组已暂停，域名将指向 0.0.0.0"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除分组", message: `确认删除分组 ${group.name}？组内账号与域名会被移出分组，不会被删除。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/groups/${index}/delete`, { method: "POST", body: {} }); toast("分组已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+      }
+    });
+
+    function openCdtDomainDialog(index) {
+      const domains = cdtState.data?.domains || [];
+      const domain = index === null ? null : domains[index];
+      cdtState.domainIndex = index;
+      $("cdtDomainDialogTitle").textContent = domain ? "编辑域名" : "添加域名";
+      $("cdtDomName").value = domain?.name || "";
+      $("cdtDomZone").value = domain?.zone || "";
+      $("cdtDomGroup").innerHTML = '<option value="">不分组</option>' + cdtGroupOptions(domain?.group || "");
+      $("cdtDomType").value = domain?.record_type || "A";
+      $("cdtDomTtl").value = domain?.ttl || 1;
+      $("cdtDomPriority").value = domain?.priority ?? 0;
+      $("cdtDomProxied").checked = Boolean(domain?.proxied);
+      $("cdtDomEnabled").checked = domain ? domain.enabled !== false : true;
+      setInlineResult($("cdtDomainResult"), "");
+      $("cdtDomainDialog").showModal();
+    }
+
+    $("cdtAddDomainButton").addEventListener("click", () => openCdtDomainDialog(null));
+    $("cdtDomainForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const body = {
+        name: $("cdtDomName").value.trim(),
+        zone: $("cdtDomZone").value.trim(),
+        group: $("cdtDomGroup").value,
+        record_type: $("cdtDomType").value,
+        ttl: Number($("cdtDomTtl").value || 1),
+        priority: Number($("cdtDomPriority").value || 0),
+        proxied: $("cdtDomProxied").checked,
+        enabled: $("cdtDomEnabled").checked,
+      };
+      const index = cdtState.domainIndex;
+      const path = index === null ? "/api/cdt/domains" : `/api/cdt/domains/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtDomainDialog").close();
+        toast(index === null ? "域名已添加" : "域名已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtDomainResult"), error.message, true); }
+    });
+
+    $("cdtDomains").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-domain-action]");
+      if (!button) return;
+      const index = Number(button.closest("[data-cdt-domain]").dataset.cdtDomain);
+      const domain = (cdtState.data?.domains || [])[index];
+      if (!domain) return;
+      const action = button.dataset.cdtDomainAction;
+      if (action === "edit") { openCdtDomainDialog(index); return; }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除域名", message: `确认删除 ${domain.name}？不会删除 Cloudflare 上的记录。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/domains/${index}/delete`, { method: "POST", body: {} }); toast("域名已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "assign") {
+        const accounts = cdtState.data?.accounts || [];
+        const choice = window.prompt(`指定实例（留空 = 释放为备用地址）\n可用：\n${accounts.map((item, i) => `${i + 1}. ${item.name}`).join("\n")}`);
+        if (choice === null) return;
+        let accountId = "";
+        const matched = accounts[Number(choice) - 1];
+        if (choice.trim() === "") accountId = "";
+        else if (matched) accountId = matched.id;
+        else accountId = choice.trim();
+        try {
+          await api(`/api/cdt/domains/${index}/assign`, { method: "POST", body: { account_id: accountId } });
+          toast("已更新域名指向");
+          await loadCdt(false);
+        } catch (error) { toast(error.message, true); }
+      }
     });
 
     applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");

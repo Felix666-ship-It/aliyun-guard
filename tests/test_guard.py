@@ -293,7 +293,7 @@ class ScheduleTests(unittest.TestCase):
             result = guard.check_one(
                 user, make_config(user), now=now, scheduled_action="stop"
             )
-        stop.assert_called_once_with(user)
+        stop.assert_called_once_with(user, guard.get_stop_mode(user, make_config(user)))
         self.assertTrue(result["action_performed"])
         self.assertEqual(result["action"], "schedule_stop")
         self.assertEqual(result["status_after"], "Stopped")

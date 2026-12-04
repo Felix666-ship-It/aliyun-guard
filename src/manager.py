@@ -21,6 +21,7 @@ import backup_manager
 import s3_backup
 import telegram_proxy
 import web_panel
+import cdt_menu
 
 
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
@@ -30,7 +31,7 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.6.25"
+APP_VERSION = "1.7.0"
 LOCAL_RELEASE_ID = "__AG_RELEASE_ID__"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
@@ -1935,7 +1936,8 @@ def menu():
         print("19) 退出")
         print("20) AWS S3 自动备份")
         print("21) 重置网页登录密码")
-        choice = prompt_int("请输入序号", 19, 1, 21)
+        print("22) CDT 流量调度（分组 / DDNS / EIP）")
+        choice = prompt_int("请输入序号", 19, 1, 22)
         try:
             if choice == 1:
                 show_status(config)
@@ -1981,6 +1983,8 @@ def menu():
                 s3_backup_menu(config)
             elif choice == 21:
                 reset_web_password(config)
+            elif choice == 22:
+                cdt_menu.cdt_menu(guard)
         except KeyboardInterrupt:
             print("\n操作已取消。")
         if choice != 19:

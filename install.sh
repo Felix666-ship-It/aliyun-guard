@@ -2725,6 +2725,8 @@ import secrets
 import threading
 import time
 
+import cdt_bot
+
 
 POLL_TIMEOUT_SECONDS = 20
 RETRY_WAIT_SECONDS = 5
@@ -2738,6 +2740,10 @@ BOT_COMMANDS = [
     {"command": "poweron", "description": "选择实例开机"},
     {"command": "poweroff", "description": "选择实例关机"},
     {"command": "schedule", "description": "管理定时开关机"},
+    {"command": "cdt", "description": "CDT 流量调度总览"},
+    {"command": "domains", "description": "查看域名与 DDNS"},
+    {"command": "groups", "description": "查看分组"},
+    {"command": "eip", "description": "更换实例 EIP"},
     {"command": "help", "description": "显示控制菜单"},
 ]
 
@@ -3053,6 +3059,11 @@ class TelegramControlService:
                     {"text": "⏹ 实例关机", "callback_data": "ag:list:stop"},
                 ],
                 [{"text": "🕒 定时计划", "callback_data": "ag:schedule"}],
+                [
+                    {"text": "📈 CDT 调度", "callback_data": "ag:cdt"},
+                    {"text": "🌐 域名", "callback_data": "ag:domains"},
+                ],
+                [{"text": "🔄 更换 EIP", "callback_data": "ag:eip"}],
                 [{"text": "✖ 关闭菜单", "callback_data": "ag:close"}],
             ]
         }
@@ -3067,6 +3078,10 @@ class TelegramControlService:
             "/poweron <序号或实例ID> - 开机\n"
             "/poweroff <序号或实例ID> - 关机\n"
             "/schedule [序号或实例ID] - 定时计划\n"
+            "/cdt - CDT 流量调度总览\n"
+            "/domains - 域名与 Cloudflare DDNS\n"
+            "/groups - 分组与切换模式\n"
+            "/eip - 更换实例 EIP\n"
             "/help - 显示控制菜单\n\n"
             "检测和关机需要确认；关机状态开机需要连续确认两次。"
         )
@@ -3572,6 +3587,10 @@ class TelegramControlService:
         parts = text.split()
         command = parts[0].split("@", 1)[0].lower()
         argument = " ".join(parts[1:]).strip()
+        if cdt_bot.handle_command(
+            self, config, telegram, chat_id, command, argument
+        ):
+            return
         if command in ("/start", "/help", "/menu"):
             self._send_help(telegram, chat_id)
         elif command == "/status":
@@ -3805,6 +3824,10 @@ class TelegramControlService:
         if data == "ag:schedule":
             self._answer_callback(telegram, callback_id)
             self._schedule_choices(telegram, chat_id, config, message_id=message_id)
+            return
+        if cdt_bot.handle_callback(
+            self, config, telegram, chat_id, data, callback_id, message_id
+        ):
             return
         if data.startswith("ag:sched:view:"):
             try:
@@ -4073,6 +4096,4907 @@ class TelegramControlService:
 def start_background(guard):
     return TelegramControlService(guard).start()
 __AG_CONTROL_PY_EOF__
+    cat > "$APP_DIR/cdt_engine.py" <<'__AG_CDT_ENGINE_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Multi-account flow scheduling: groups, thresholds, switch modes, DDNS.
+
+This is the reconciliation core shared by the scheduler, the web panel and
+the Telegram bot. It is pure logic plus injected operations, so the whole
+decision layer is testable without touching Aliyun or Cloudflare:
+
+    accounts + domains + config -> Plan(actions, notifications)
+    Plan -> execute_plan(...)  -> calls cloud.start/stop and dns.set_record
+
+Semantics ported from Alicloud_ECS_CDTPanel:
+
+* allocatable = ddns_enabled and usage known and usage < threshold and
+  status in (Running, Stopped, Starting, Pending) and inside daily window
+* eviction uses 2% hysteresis around the protection threshold
+* per-group switch modes: time / load_balance / dynamic (no "both" at
+  group level; a group with no mode follows the global mode)
+* switch reasons, in priority order: threshold_eviction, daily_window,
+  initial_assign, fixed_time, interval_switch, dynamic_switch, traffic_diff
+* execute order is strictly start -> dns -> stop, so a DNS change never
+  points at a stopped instance while the old one gets stopped last
+"""
+
+import datetime as dt
+import re
+
+
+RECOVERY_HYSTERESIS_PCT = 2.0
+IDLE_PRESTART_LEAD_SECONDS = 30
+PRESTART_GB_LEAD = 1.0
+PRESTART_PCT_LEAD = 1.0
+THRESHOLD_ALARM_PCT = 80.0
+MIN_DYNAMIC_INTERVAL_MINUTES = 30
+
+ACTION_START = "start"
+ACTION_STOP = "stop"
+ACTION_DNS = "dns"
+ACTION_DNS_FALLBACK = "dns_fallback"
+ACTION_DNS_RESTORE = "dns_restore"
+
+SWITCH_MODES = ("time", "load_balance", "dynamic", "both")
+GROUP_SWITCH_MODES = ("", "time", "load_balance", "dynamic")
+EXCLUSION_ACTIONS = ("none", "stop", "stop_charging")
+RECOVERY_ACTIONS = ("start", "keep_stopped")
+TIME_SWITCH_MODES = ("", "auto", "off", "interval", "fixed_time")
+
+SWITCH_MODE_LABELS = {
+    "time": "定时轮巡",
+    "load_balance": "负载均衡",
+    "dynamic": "动态切换",
+    "both": "定时 + 负载均衡",
+}
+
+SWITCH_RULE_LABELS = {
+    "threshold_eviction": "流量超阈值踢出",
+    "daily_window": "每日开机窗口外",
+    "initial_assign": "首次分配",
+    "fixed_time": "每天固定时刻切换",
+    "interval_switch": "定时轮巡切换",
+    "dynamic_switch": "动态切换（切到剩余流量最多）",
+    "traffic_diff": "流量差值达标切换",
+    "traffic_diff_gb": "流量差值达标切换（GB 模式）",
+    "ip_changed": "实例公网 IP 变化",
+    "keepalive": "保活拉起",
+    "keepalive_before_switch": "切换目标已停机，先保活拉起",
+    "idle": "闲时停机",
+    "exclusion": "流量保护停机",
+    "no_allocatable": "无可分配实例",
+    "group_paused": "分组已暂停",
+}
+
+DEFAULT_CDT_CONFIG = {
+    "enabled": False,
+    "switch_mode": "both",
+    "quota_gb": 200,
+    "protection_threshold_pct": 95,
+    "switch_diff_pct": 10,
+    "switch_diff_mode": "percent",
+    "switch_diff_gb": 10,
+    "exclusion_action": "none",
+    "idle_action": "none",
+    "check_interval_minutes": 5,
+    "fixed_switch_time": "",
+    "time_switch_mode": "",
+    "interval_hours": 6,
+    "custom_interval_minutes": 0,
+    "interval_start_time": "00:00:00",
+    "dynamic_interval_minutes": 30,
+    "fallback_address": "fallback.example.xyz",
+    "threshold_recovery_action": "start",
+    "cloudflare_token": "",
+    "cloudflare_zone": "",
+    "cloudflare_email": "",
+    "daily_report_enabled": True,
+    "daily_report_time": "00:00",
+    "notify_threshold_alarm": True,
+    "notify_group_change": True,
+    "notify_eip_replace": True,
+}
+
+
+class CdtEngineError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# normalization helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_hhmm(value):
+    """HH:MM -> (hour, minute); anything malformed falls back to (0, 0)."""
+    parts = str(value or "").strip().split(":")
+    if len(parts) != 2:
+        return 0, 0
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return 0, 0
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        return 0, 0
+    return hour, minute
+
+
+def parse_hhmmss(value):
+    """HH:MM[:SS] -> (hour, minute, second); empty or malformed -> None."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        numbers = [int(item) for item in parts]
+    except (TypeError, ValueError):
+        return None
+    while len(numbers) < 3:
+        numbers.append(0)
+    hour, minute, second = numbers
+    if not 0 <= hour < 24 or not 0 <= minute < 60 or not 0 <= second < 60:
+        return None
+    return hour, minute, second
+
+
+def normalize_switch_mode(value, allow_both=True):
+    mode = str(value or "").strip().lower()
+    allowed = SWITCH_MODES if allow_both else GROUP_SWITCH_MODES
+    return mode if mode in allowed else ("both" if allow_both else "")
+
+
+def normalize_exclusion(value):
+    mode = str(value or "").strip().lower()
+    if mode == "evict_ddns":
+        return "none"
+    return mode if mode in EXCLUSION_ACTIONS else "none"
+
+
+def normalize_recovery(value):
+    mode = str(value or "").strip().lower()
+    return mode if mode in RECOVERY_ACTIONS else "start"
+
+
+def normalize_time_switch_mode(value):
+    mode = str(value or "").strip().lower()
+    if mode == "night_only":
+        return "off"
+    return mode if mode in TIME_SWITCH_MODES else ""
+
+
+def normalize_diff_mode(value):
+    mode = str(value or "").strip().lower()
+    return mode if mode in ("percent", "gb") else "percent"
+
+
+def to_float(value, default=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number
+
+
+def to_int(value, default=0):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def to_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value or "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def cdt_config(config):
+    """Return the normalized ``cdt`` block of the daemon config."""
+    raw = config.get("cdt", {}) if isinstance(config, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    merged = dict(DEFAULT_CDT_CONFIG)
+    merged.update({key: value for key, value in raw.items() if value is not None})
+    merged["enabled"] = to_bool(merged.get("enabled"), False)
+    merged["switch_mode"] = normalize_switch_mode(merged.get("switch_mode"), True)
+    merged["quota_gb"] = max(1.0, to_float(merged.get("quota_gb"), 200.0))
+    threshold = to_float(merged.get("protection_threshold_pct"), 95.0)
+    merged["protection_threshold_pct"] = min(100.0, max(1.0, threshold))
+    merged["switch_diff_pct"] = max(0.0, to_float(merged.get("switch_diff_pct"), 10.0))
+    merged["switch_diff_mode"] = normalize_diff_mode(merged.get("switch_diff_mode"))
+    merged["switch_diff_gb"] = max(0.0, to_float(merged.get("switch_diff_gb"), 10.0))
+    merged["exclusion_action"] = normalize_exclusion(merged.get("exclusion_action"))
+    merged["idle_action"] = normalize_exclusion(merged.get("idle_action"))
+    merged["check_interval_minutes"] = max(1, to_int(merged.get("check_interval_minutes"), 5))
+    merged["fixed_switch_time"] = str(merged.get("fixed_switch_time") or "").strip()
+    merged["time_switch_mode"] = normalize_time_switch_mode(merged.get("time_switch_mode"))
+    merged["interval_hours"] = max(0, to_int(merged.get("interval_hours"), 6))
+    merged["custom_interval_minutes"] = max(0, to_int(merged.get("custom_interval_minutes"), 0))
+    merged["interval_start_time"] = (
+        str(merged.get("interval_start_time") or "").strip() or "00:00:00"
+    )
+    merged["dynamic_interval_minutes"] = max(
+        MIN_DYNAMIC_INTERVAL_MINUTES, to_int(merged.get("dynamic_interval_minutes"), 30)
+    )
+    merged["fallback_address"] = (
+        str(merged.get("fallback_address") or "").strip() or "fallback.example.xyz"
+    )
+    merged["threshold_recovery_action"] = normalize_recovery(
+        merged.get("threshold_recovery_action")
+    )
+    merged["daily_report_enabled"] = to_bool(merged.get("daily_report_enabled"), True)
+    merged["daily_report_time"] = str(merged.get("daily_report_time") or "00:00")
+    for key in ("notify_threshold_alarm", "notify_group_change", "notify_eip_replace"):
+        merged[key] = to_bool(merged.get(key), True)
+    return merged
+
+
+def validate_cdt_config(config):
+    """Raise CdtEngineError for values the scheduler cannot run with."""
+    cdt = cdt_config(config)
+    if cdt.get("enabled"):
+        if cdt["switch_mode"] not in SWITCH_MODES:
+            raise CdtEngineError("switch_mode 必须是 time、load_balance、dynamic 或 both")
+        if cdt["time_switch_mode"] in ("", "auto", "fixed_time") and cdt["fixed_switch_time"]:
+            if parse_hhmm(cdt["fixed_switch_time"]) == (0, 0) and cdt["fixed_switch_time"] not in (
+                "00:00",
+                "0:00",
+            ):
+                raise CdtEngineError("fixed_switch_time 必须是 HH:MM")
+        if parse_hhmmss(cdt["interval_start_time"]) is None:
+            raise CdtEngineError("interval_start_time 必须是 HH:MM 或 HH:MM:SS")
+        if not is_plausible_fallback(cdt["fallback_address"]):
+            raise CdtEngineError("fallback_address 必须是有效的 IPv4 地址或域名")
+    groups = config.get("groups") if isinstance(config, dict) else None
+    if groups is not None:
+        if not isinstance(groups, list):
+            raise CdtEngineError("groups 必须是数组")
+        seen = set()
+        for index, group in enumerate(groups, 1):
+            if not isinstance(group, dict):
+                raise CdtEngineError("第 {} 个分组不是对象".format(index))
+            name = str(group.get("name") or "").strip()
+            if not name:
+                raise CdtEngineError("第 {} 个分组缺少 name".format(index))
+            if name in seen:
+                raise CdtEngineError("分组名称重复: {}".format(name))
+            seen.add(name)
+            mode = group.get("switch_mode", "")
+            if mode and normalize_switch_mode(mode, False) != mode:
+                raise CdtEngineError(
+                    "第 {} 个分组的 switch_mode 非法（只允许 time/load_balance/dynamic 或留空）".format(
+                        index
+                    )
+                )
+            if group.get("fixed_switch_time"):
+                hour, minute = parse_hhmm(group["fixed_switch_time"])
+                if (hour, minute) == (0, 0) and str(group["fixed_switch_time"]).strip() not in (
+                    "00:00",
+                    "0:00",
+                ):
+                    raise CdtEngineError("第 {} 个分组的 fixed_switch_time 必须是 HH:MM".format(index))
+    domains = config.get("domains") if isinstance(config, dict) else None
+    if domains is not None:
+        if not isinstance(domains, list):
+            raise CdtEngineError("domains 必须是数组")
+        names = set()
+        for index, domain in enumerate(domains, 1):
+            if not isinstance(domain, dict):
+                raise CdtEngineError("第 {} 个域名不是对象".format(index))
+            name = str(domain.get("name") or "").strip()
+            if not name:
+                raise CdtEngineError("第 {} 个域名缺少 name".format(index))
+            lowered = name.lower()
+            if lowered in names:
+                raise CdtEngineError("域名重复配置: {}".format(name))
+            names.add(lowered)
+            if re.search(r"\s", name):
+                raise CdtEngineError("域名不能包含空白: {}".format(name))
+    return cdt
+
+
+def is_plausible_fallback(value):
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", text):
+        try:
+            parts = [int(item) for item in text.split(".")]
+        except ValueError:
+            return False
+        return all(0 <= part <= 255 for part in parts)
+    return bool(re.match(r"^[A-Za-z0-9]([A-Za-z0-9\-.]*[A-Za-z0-9])?$", text))
+
+
+# ---------------------------------------------------------------------------
+# views
+# ---------------------------------------------------------------------------
+
+
+def build_account_view(account, cdt, group_ids=None):
+    """Turn one configured account entry into the scheduling view."""
+    quota = to_float(account.get("quota_gb"), cdt["quota_gb"]) or cdt["quota_gb"]
+    used = account.get("traffic_gb")
+    if used is None:
+        used = account.get("traffic_used_gb")
+    view = {
+        "id": str(account.get("id") or account.get("name") or ""),
+        "name": str(account.get("name") or account.get("id") or "未命名"),
+        "account_id": str(account.get("account_id") or ""),
+        "region": str(account.get("region") or ""),
+        "instance_id": str(account.get("instance_id") or ""),
+        "site": str(account.get("site") or "global"),
+        "quota_gb": float(quota),
+        "used_gb": None if used is None else float(used),
+        "status": str(account.get("status") or ""),
+        "public_ip": str(account.get("public_ip") or ""),
+        "priority": to_int(account.get("priority"), 0),
+        "group_ids": list(group_ids if group_ids is not None else account.get("group_ids") or []),
+        "daily_schedule_enabled": to_bool(account.get("daily_schedule_enabled"), False),
+        "daily_on_time": str(account.get("daily_on_time") or "08:00"),
+        "daily_off_time": str(account.get("daily_off_time") or "20:00"),
+        "ddns_enabled": to_bool(account.get("ddns_enabled"), True),
+        "stop_reason": str(account.get("stop_reason") or ""),
+        "threshold_override_action": str(account.get("threshold_override_action") or ""),
+        "threshold_override_month": str(account.get("threshold_override_month") or ""),
+        "paused": to_bool(account.get("paused"), False),
+        "last_bill": account.get("billing"),
+    }
+    for key in (
+        "protection_threshold_pct",
+        "switch_diff_pct",
+        "switch_diff_gb",
+        "switch_diff_mode",
+        "exclusion_action",
+        "recovery_action",
+    ):
+        if account.get(key) is not None:
+            view[key] = account.get(key)
+    return view
+
+
+def build_group_views(config, cdt):
+    groups = config.get("groups")
+    if not isinstance(groups, list):
+        return None
+    out = []
+    for group in groups:
+        out.append(
+            {
+                "id": str(group.get("name")),
+                "name": str(group.get("name") or "默认分组"),
+                "switch_mode": normalize_switch_mode(group.get("switch_mode"), False),
+                "interval_hours": group.get("interval_hours"),
+                "custom_interval_minutes": group.get("custom_interval_minutes"),
+                "interval_start_time": group.get("interval_start_time"),
+                "fixed_switch_time": group.get("fixed_switch_time"),
+                "switch_diff_mode": group.get("switch_diff_mode"),
+                "switch_diff_gb": group.get("switch_diff_gb"),
+                "switch_diff_pct": group.get("switch_diff_pct"),
+                "time_switch_mode": group.get("time_switch_mode"),
+                "dynamic_interval_minutes": group.get("dynamic_interval_minutes"),
+                "exclusion_action": group.get("exclusion_action"),
+                "recovery_action": group.get("recovery_action"),
+                "idle_action": group.get("idle_action"),
+                "paused": to_bool(group.get("paused"), False),
+            }
+        )
+    return out
+
+
+def build_domain_views(config):
+    domains = config.get("domains")
+    if not isinstance(domains, list):
+        return []
+    out = []
+    for index, domain in enumerate(domains):
+        out.append(
+            {
+                "id": "{}#{}".format(str(domain.get("name") or ""), index),
+                "order": index,
+                "name": str(domain.get("name") or ""),
+                "zone": str(domain.get("zone") or ""),
+                "priority": to_int(domain.get("priority"), 0),
+                "record_type": str(domain.get("record_type") or "A").upper(),
+                "ttl": to_int(domain.get("ttl"), 1) or 1,
+                "proxied": to_bool(domain.get("proxied"), False),
+                "current_account_id": domain.get("current_account_id") or None,
+                "current_ip": str(domain.get("current_ip") or ""),
+                "fallback_active": to_bool(domain.get("fallback_active"), False),
+                "enabled": to_bool(domain.get("enabled"), True),
+                "group_id": str(domain.get("group") or domain.get("group_id") or ""),
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# effective values
+# ---------------------------------------------------------------------------
+
+
+def usage_rate(account):
+    used = account.get("used_gb")
+    quota = to_float(account.get("quota_gb"), 0.0)
+    if used is None or quota <= 0:
+        return None
+    return (float(used) / quota) * 100.0
+
+
+def eff_protection(account, cfg):
+    value = account.get("protection_threshold_pct")
+    return float(value) if value is not None else cfg["protection_threshold_pct"]
+
+
+def eff_diff(account, cfg):
+    value = account.get("switch_diff_pct")
+    return float(value) if value is not None else cfg["switch_diff_pct"]
+
+
+def eff_diff_mode(account, cfg):
+    value = account.get("switch_diff_mode")
+    return normalize_diff_mode(value if value else cfg["switch_diff_mode"])
+
+
+def eff_diff_gb(account, cfg):
+    value = account.get("switch_diff_gb")
+    return float(value) if value is not None else cfg["switch_diff_gb"]
+
+
+def eff_exclusion(account, cfg):
+    value = account.get("exclusion_action")
+    return normalize_exclusion(value if value else cfg["exclusion_action"])
+
+
+def eff_recovery(account, cfg):
+    value = account.get("recovery_action")
+    return normalize_recovery(value if value else cfg["threshold_recovery_action"])
+
+
+def threshold_override_active(account, now):
+    if str(account.get("threshold_override_action") or "").strip().lower() != "none":
+        return False
+    month = str(account.get("threshold_override_month") or "").strip()
+    if not month or now is None:
+        return False
+    return month == now.strftime("%Y-%m")
+
+
+def eff_exclusion_now(account, cfg, now):
+    if threshold_override_active(account, now):
+        return "none"
+    return eff_exclusion(account, cfg)
+
+
+def keepalive_blocked(account):
+    reason = str(account.get("stop_reason") or "").strip().lower()
+    return reason if reason in ("manual", "threshold") else ""
+
+
+def group_config(group, cfg):
+    """Group fields override global ones; empty fields inherit."""
+    if not group:
+        return cfg
+    out = dict(cfg)
+    mode = group.get("switch_mode") or ""
+    if mode:
+        out["switch_mode"] = normalize_switch_mode(mode, False)
+    for key, cast in (
+        ("interval_hours", to_int),
+        ("custom_interval_minutes", to_int),
+        ("dynamic_interval_minutes", to_int),
+    ):
+        if group.get(key) is not None:
+            out[key] = cast(group.get(key), out.get(key) or 0)
+    for key in ("interval_start_time", "fixed_switch_time"):
+        if group.get(key) is not None and str(group.get(key)).strip():
+            out[key] = str(group[key]).strip()
+    if group.get("switch_diff_mode"):
+        out["switch_diff_mode"] = normalize_diff_mode(group["switch_diff_mode"])
+    if group.get("switch_diff_gb") is not None:
+        out["switch_diff_gb"] = to_float(group["switch_diff_gb"], out["switch_diff_gb"])
+    if group.get("switch_diff_pct") is not None:
+        out["switch_diff_pct"] = to_float(group["switch_diff_pct"], out["switch_diff_pct"])
+    if group.get("time_switch_mode") is not None:
+        out["time_switch_mode"] = normalize_time_switch_mode(group["time_switch_mode"])
+    elif out.get("switch_mode") == "time":
+        out["time_switch_mode"] = "interval"
+    if group.get("idle_action"):
+        out["idle_action"] = normalize_exclusion(group["idle_action"])
+    if group.get("dynamic_interval_minutes") is not None:
+        out["dynamic_interval_minutes"] = max(
+            MIN_DYNAMIC_INTERVAL_MINUTES,
+            to_int(group["dynamic_interval_minutes"], out["dynamic_interval_minutes"]),
+        )
+    return out
+
+
+def effective_dynamic_interval(cfg):
+    value = to_int(cfg.get("dynamic_interval_minutes"), 30) or 30
+    return max(MIN_DYNAMIC_INTERVAL_MINUTES, value)
+
+
+def effective_interval_minutes(cfg):
+    if str(cfg.get("switch_mode") or "").lower() == "dynamic":
+        return effective_dynamic_interval(cfg)
+    custom = to_int(cfg.get("custom_interval_minutes"), 0)
+    if custom > 0:
+        return custom
+    hours = to_int(cfg.get("interval_hours"), 0)
+    if hours > 0:
+        return hours * 60
+    return 360
+
+
+def latest_scheduled_moment(now, start, minutes):
+    hour, minute, second = start
+    base = now.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    if base > now:
+        base -= dt.timedelta(days=1)
+    if minutes > 0:
+        step = dt.timedelta(minutes=minutes)
+        steps = int((now - base).total_seconds() // step.total_seconds())
+        if steps > 0:
+            base += step * steps
+    return base
+
+
+def interval_anchor_for(now, cfg):
+    start = parse_hhmmss(cfg.get("interval_start_time"))
+    if start is None:
+        return None
+    return latest_scheduled_moment(now, start, effective_interval_minutes(cfg))
+
+
+def interval_due(now, anchor, cfg):
+    minutes = effective_interval_minutes(cfg)
+    if anchor is None:
+        start = parse_hhmmss(cfg.get("interval_start_time"))
+        if start is not None:
+            moment = latest_scheduled_moment(now, start, minutes)
+            return (now - moment) < dt.timedelta(minutes=1)
+        if to_int(cfg.get("custom_interval_minutes"), 0) > 0:
+            return False
+        hours = to_int(cfg.get("interval_hours"), 0) or 6
+        return now.minute == 0 and now.hour % hours == 0
+    return (now - anchor) >= dt.timedelta(minutes=minutes)
+
+
+def in_daily_window(account, now):
+    if not account.get("daily_schedule_enabled"):
+        return True
+    on_hour, on_minute = parse_hhmm(account.get("daily_on_time") or "08:00")
+    off_hour, off_minute = parse_hhmm(account.get("daily_off_time") or "20:00")
+    on_at = now.replace(hour=on_hour, minute=on_minute, second=0, microsecond=0)
+    off_at = now.replace(hour=off_hour, minute=off_minute, second=0, microsecond=0)
+    if off_at <= on_at:
+        off_at += dt.timedelta(days=1)
+    if now < on_at:
+        on_at -= dt.timedelta(days=1)
+        off_at -= dt.timedelta(days=1)
+    return on_at <= now < off_at
+
+
+def is_allocatable(account, cfg, now):
+    if not account.get("ddns_enabled"):
+        return False
+    if usage_rate(account) is None:
+        return False
+    if usage_rate(account) >= eff_protection(account, cfg):
+        return False
+    if str(account.get("status") or "") not in ("Running", "Stopped", "Starting", "Pending"):
+        return False
+    if now is not None and not in_daily_window(account, now):
+        return False
+    return True
+
+
+def sorted_accounts(accounts):
+    return sorted(
+        accounts,
+        key=lambda item: (
+            usage_rate(item) is None,
+            usage_rate(item) if usage_rate(item) is not None else 0.0,
+            to_int(item.get("priority"), 0),
+            str(item.get("id") or ""),
+        ),
+    )
+
+
+def assign_domains(domains, accounts, cfg, now, exclude_ids):
+    pool = [
+        account
+        for account in sorted_accounts(accounts)
+        if str(account.get("id")) not in exclude_ids and is_allocatable(account, cfg, now)
+    ]
+    if not pool:
+        return {}
+    enabled = [domain for domain in domains if domain.get("enabled")]
+    enabled.sort(key=lambda item: (to_int(item.get("priority"), 0), to_int(item.get("order"), 0)))
+    return {
+        domain["id"]: str(pool[index % len(pool)].get("id"))
+        for index, domain in enumerate(enabled)
+    }
+
+
+def switch_rule_text(reason):
+    return SWITCH_RULE_LABELS.get(str(reason or "").lower(), str(reason or ""))
+
+
+def group_change_body(group_name, current_name, target_name, reason, switch_mode):
+    rule = switch_rule_text(reason)
+    label = SWITCH_MODE_LABELS.get(str(switch_mode or "").lower(), "")
+    suffix = rule
+    if label and label != rule:
+        suffix = "{}：{}".format(label, rule)
+    return "【{}】{} 已替换为 {}（{}）".format(group_name, current_name, target_name, suffix)
+
+
+# ---------------------------------------------------------------------------
+# plan
+# ---------------------------------------------------------------------------
+
+
+def new_plan():
+    return {
+        "assignments": {},
+        "actions": [],
+        "notifications": [],
+        "evicted_ids": [],
+        "fallback_domain_ids": [],
+        "paused_domain_ids": [],
+        "fixed_done_by_group": {},
+        "time_switch_by_group": {},
+        "interval_anchor_by_group": {},
+        "keepalive_skipped": [],
+        "summary": "",
+        "group_ids": [],
+    }
+
+
+def _action(kind, domain_id=None, account_id=None, target_ip="", reason="", detail="", stop_charging=False):
+    return {
+        "kind": kind,
+        "domain_id": domain_id,
+        "account_id": account_id,
+        "target_ip": target_ip,
+        "reason": reason,
+        "detail": detail,
+        "stop_charging": bool(stop_charging),
+    }
+
+
+def _notify(event, title, body):
+    return {"event": event, "title": title, "body": body}
+
+
+def _record_skip(plan, account, reason):
+    for item in plan["keepalive_skipped"]:
+        if item["account_id"] == account.get("id") and item["reason"] == reason:
+            return
+    plan["keepalive_skipped"].append({"account_id": account.get("id"), "reason": reason})
+
+
+def _already_queued_stop(plan, account_id):
+    key = str(account_id)
+    return any(
+        action["kind"] == ACTION_STOP and str(action.get("account_id")) == key
+        for action in plan["actions"]
+    )
+
+
+def _maybe_stop_evicted(plan, account, cfg, stopped_ids, domain, now):
+    key = str(account.get("id"))
+    if key in stopped_ids or _already_queued_stop(plan, key):
+        stopped_ids.add(key)
+        return
+    action = eff_exclusion_now(account, cfg, now)
+    if action == "none":
+        stopped_ids.add(key)
+        return
+    if action in ("stop", "stop_charging"):
+        stopped_ids.add(key)
+        rate = usage_rate(account)
+        usage = ""
+        if rate is not None and account.get("used_gb") is not None:
+            usage = "（用量 {:.2f}% / {:.2f} G，阈值 {:.0f}%）".format(
+                rate, float(account["used_gb"]), eff_protection(account, cfg)
+            )
+        verb = "节省停机" if action == "stop_charging" else "停机"
+        plan["actions"].append(
+            _action(
+                ACTION_STOP,
+                domain_id=domain["id"],
+                account_id=key,
+                reason="exclusion",
+                detail="{} 排除操作：{}{}".format(account.get("name"), verb, usage),
+                stop_charging=(action == "stop_charging"),
+            )
+        )
+        plan["notifications"].append(
+            _notify("exclusion", "排除操作完成", "{} 已执行{}".format(account.get("name"), verb))
+        )
+
+
+def _account_in_group(account, group_id):
+    group_ids = account.get("group_ids") or []
+    if group_ids:
+        return str(group_id) in [str(item) for item in group_ids]
+    return False
+
+
+def _sorted_domains(domains):
+    enabled = [domain for domain in domains if domain.get("enabled")]
+    enabled.sort(key=lambda item: (to_int(item.get("priority"), 0), to_int(item.get("order"), 0)))
+    return enabled
+
+
+def plan_single(
+    accounts,
+    domains,
+    cfg,
+    now,
+    fixed_done_dates,
+    last_switch_at,
+    grouped,
+    previously_evicted,
+    group_name,
+    force_dynamic=False,
+    shared_stopped=None,
+):
+    fixed_done_dates = fixed_done_dates or set()
+    previously_evicted = previously_evicted or set()
+    today = now.strftime("%Y-%m-%d")
+    by_id = {str(account.get("id")): account for account in accounts}
+    plan = new_plan()
+
+    # --- threshold eviction with hysteresis ---
+    evicted = set()
+    for account in accounts:
+        rate = usage_rate(account)
+        if rate is None:
+            continue
+        threshold = eff_protection(account, cfg)
+        if rate >= threshold or (
+            str(account.get("id")) in previously_evicted
+            and rate >= threshold - RECOVERY_HYSTERESIS_PCT
+        ):
+            evicted.add(str(account.get("id")))
+    plan["evicted_ids"] = [
+        account["id"] for account in sorted_accounts(accounts) if str(account.get("id")) in evicted
+    ]
+
+    pool = [
+        account
+        for account in sorted_accounts(accounts)
+        if str(account.get("id")) not in evicted and is_allocatable(account, cfg, now)
+    ]
+    pool_ids = {str(account.get("id")) for account in pool}
+
+    # --- switch-mode gating ---
+    mode = cfg.get("switch_mode")
+    time_enabled = mode in ("time", "both")
+    diff_enabled = mode in ("load_balance", "both")
+    dynamic_enabled = mode == "dynamic"
+    tmode = normalize_time_switch_mode(cfg.get("time_switch_mode")) or "auto"
+
+    # An explicit fixed time wins; otherwise "auto" must still switch, so it
+    # degrades to interval switching. Without this, selecting 定时轮巡 with no
+    # fixed time configured would silently never switch anything.
+    if time_enabled and tmode == "auto" and not cfg.get("fixed_switch_time"):
+        tmode = "interval"
+
+    fixed_due = False
+    if time_enabled and tmode in ("auto", "fixed_time") and cfg.get("fixed_switch_time"):
+        hour, minute = parse_hhmm(cfg["fixed_switch_time"])
+        fixed_due = (
+            now.hour * 60 + now.minute >= hour * 60 + minute
+        ) and today not in fixed_done_dates
+
+    interval_due_flag = False
+    dynamic_due_flag = False
+    if time_enabled and tmode == "interval":
+        if interval_due(now, last_switch_at, cfg):
+            interval_due_flag = True
+        elif last_switch_at is None:
+            anchor = interval_anchor_for(now, cfg) or now
+            plan["interval_anchor_by_group"][group_name] = anchor
+    if dynamic_enabled:
+        if force_dynamic or interval_due(now, last_switch_at, cfg):
+            dynamic_due_flag = True
+        elif last_switch_at is None:
+            anchor = interval_anchor_for(now, cfg) or now
+            plan["interval_anchor_by_group"][group_name] = anchor
+
+    if grouped:
+        # One group is one pool: every enabled domain in the group points at
+        # the same best instance. Skipping the extra domains would leave them
+        # on a stale IP forever (their ip_changed resync never runs).
+        assignments = {}
+        enabled = _sorted_domains(domains)
+        if pool:
+            best = str(pool[0].get("id"))
+            for domain in enabled:
+                assignments[domain["id"]] = best
+    else:
+        assignments = assign_domains(domains, accounts, cfg, now, evicted)
+
+    fixed_triggered = False
+    interval_triggered = False
+    dynamic_triggered = False
+    # ``shared_stopped`` lets the group passes agree on which accounts were
+    # already queued for a stop, so one round never stops an instance twice.
+    stopped_ids = shared_stopped if shared_stopped is not None else set()
+    started_ids = set()
+
+    for domain in _sorted_domains(domains):
+        target_id = assignments.get(domain["id"])
+        has_target = target_id is not None
+        current = None
+        if domain.get("current_account_id"):
+            current = by_id.get(str(domain["current_account_id"]))
+
+        if not has_target:
+            plan["assignments"][domain["id"]] = None
+            plan["fallback_domain_ids"].append(domain["id"])
+            if not domain.get("fallback_active"):
+                plan["actions"].append(
+                    _action(
+                        ACTION_DNS_FALLBACK,
+                        domain_id=domain["id"],
+                        target_ip=cfg["fallback_address"],
+                        reason="no_allocatable",
+                        detail="{} 无可分配实例，切备用地址".format(domain["name"]),
+                    )
+                )
+                plan["notifications"].append(
+                    _notify(
+                        "fallback",
+                        "备用地址已启用",
+                        "{}：无可分配实例，已指向备用地址 {}".format(
+                            domain["name"], cfg["fallback_address"]
+                        ),
+                    )
+                )
+            if current is not None and str(current.get("id")) in evicted:
+                rate = usage_rate(current) or 0.0
+                suffix = ""
+                if eff_exclusion(current, cfg) == "none":
+                    suffix = "；排除操作=无，不停机，用量回落后自动恢复。"
+                plan["notifications"].append(
+                    _notify(
+                        "traffic_protection",
+                        "流量保护：账户已跳出",
+                        "{} 使用率 {:.2f}% ≥ 阈值 {:.0f}%，{} 已切到备用地址{}".format(
+                            current.get("name"),
+                            rate,
+                            eff_protection(current, cfg),
+                            domain["name"],
+                            suffix,
+                        ),
+                    )
+                )
+                _maybe_stop_evicted(plan, current, cfg, stopped_ids, domain, now)
+            continue
+
+        target = by_id[target_id]
+        plan["assignments"][domain["id"]] = target_id
+
+        if domain.get("fallback_active"):
+            plan["notifications"].append(
+                _notify(
+                    "fallback",
+                    "备用地址已恢复",
+                    "{}：已有可分配实例，恢复指向 {}".format(domain["name"], target.get("name")),
+                )
+            )
+
+        # --- already the target: keepalive and IP resync only ---
+        if current is not None and str(current.get("id")) == target_id:
+            if current.get("status") == "Stopped" and str(current.get("id")) not in started_ids:
+                blocked = keepalive_blocked(current)
+                if blocked:
+                    _record_skip(plan, current, blocked)
+                else:
+                    started_ids.add(str(current.get("id")))
+                    plan["actions"].append(
+                        _action(
+                            ACTION_START,
+                            domain_id=domain["id"],
+                            account_id=str(current.get("id")),
+                            reason="keepalive",
+                            detail="{} 已停机，保活拉起".format(current.get("name")),
+                        )
+                    )
+            elif (
+                current.get("status") == "Running"
+                and current.get("public_ip")
+                and current.get("public_ip") != domain.get("current_ip")
+            ):
+                plan["actions"].append(
+                    _action(
+                        ACTION_DNS,
+                        domain_id=domain["id"],
+                        account_id=str(current.get("id")),
+                        target_ip=current.get("public_ip"),
+                        reason="ip_changed",
+                        detail="{} IP 已变（{} → {}），重新同步".format(
+                            domain["name"],
+                            domain.get("current_ip") or "—",
+                            current.get("public_ip"),
+                        ),
+                    )
+                )
+            continue
+
+        # --- switching: decide why ---
+        serving = (
+            current is not None
+            and str(current.get("id")) in pool_ids
+            and current.get("status") == "Running"
+            and usage_rate(current) is not None
+        )
+        reason = ""
+        if current is not None and str(current.get("id")) in evicted:
+            reason = "threshold_eviction"
+        elif current is not None and not in_daily_window(current, now):
+            reason = "daily_window"
+        elif not serving:
+            reason = "initial_assign"
+        elif fixed_due:
+            reason = "fixed_time"
+            fixed_triggered = True
+        elif interval_due_flag:
+            reason = "interval_switch"
+            interval_triggered = True
+        elif dynamic_due_flag:
+            reason = "dynamic_switch"
+            dynamic_triggered = True
+        elif diff_enabled and current is not None:
+            cur_rate, tgt_rate = usage_rate(current), usage_rate(target)
+            if cur_rate is not None and tgt_rate is not None:
+                if eff_diff_mode(current, cfg) == "gb":
+                    gap_gb = float(current.get("used_gb") or 0.0) - float(
+                        target.get("used_gb") or 0.0
+                    )
+                    threshold_gb = eff_diff_gb(current, cfg)
+                    if gap_gb >= threshold_gb:
+                        reason = "traffic_diff_gb"
+                    elif (
+                        target.get("status") == "Stopped"
+                        and str(target.get("stop_reason") or "").strip().lower() in ("", "idle")
+                        and gap_gb >= threshold_gb - PRESTART_GB_LEAD
+                    ):
+                        if str(target.get("id")) not in started_ids:
+                            started_ids.add(str(target.get("id")))
+                            plan["actions"].append(
+                                _action(
+                                    ACTION_START,
+                                    domain_id=domain["id"],
+                                    account_id=str(target.get("id")),
+                                    reason="idle_prestart",
+                                    detail="{} 流量差值进入预启动区（差 {:.1f} GB，阈值 {:.0f} GB），提前开机".format(
+                                        target.get("name"), gap_gb, threshold_gb
+                                    ),
+                                )
+                            )
+                else:
+                    gap = cur_rate - tgt_rate
+                    threshold_pct = eff_diff(current, cfg)
+                    if gap >= threshold_pct:
+                        reason = "traffic_diff"
+                    elif (
+                        target.get("status") == "Stopped"
+                        and str(target.get("stop_reason") or "").strip().lower() in ("", "idle")
+                        and gap >= threshold_pct - PRESTART_PCT_LEAD
+                    ):
+                        if str(target.get("id")) not in started_ids:
+                            started_ids.add(str(target.get("id")))
+                            plan["actions"].append(
+                                _action(
+                                    ACTION_START,
+                                    domain_id=domain["id"],
+                                    account_id=str(target.get("id")),
+                                    reason="idle_prestart",
+                                    detail="{} 流量差值进入预启动区（差 {:.2f}%，阈值 {:.0f}%），提前开机".format(
+                                        target.get("name"), gap, threshold_pct
+                                    ),
+                                )
+                            )
+        if not reason:
+            continue
+
+        dns_queued = False
+        target_status = str(target.get("status") or "")
+        if target_status == "Stopped":
+            blocked = keepalive_blocked(target)
+            if blocked:
+                _record_skip(plan, target, blocked)
+                continue
+            if str(target.get("id")) not in started_ids:
+                started_ids.add(str(target.get("id")))
+                plan["actions"].append(
+                    _action(
+                        ACTION_START,
+                        domain_id=domain["id"],
+                        account_id=str(target.get("id")),
+                        reason="keepalive_before_switch",
+                        detail="切换目标 {} 已停机，先保活拉起".format(target.get("name")),
+                    )
+                )
+            if target.get("public_ip"):
+                plan["actions"].append(
+                    _action(
+                        ACTION_DNS,
+                        domain_id=domain["id"],
+                        account_id=str(target.get("id")),
+                        target_ip=target.get("public_ip"),
+                        reason=reason,
+                        detail="{} 待 {} Running 后切过去".format(domain["name"], target.get("name")),
+                    )
+                )
+                dns_queued = True
+        elif target_status == "Running":
+            if not target.get("public_ip"):
+                continue
+            plan["actions"].append(
+                _action(
+                    ACTION_DNS,
+                    domain_id=domain["id"],
+                    account_id=str(target.get("id")),
+                    target_ip=target.get("public_ip"),
+                    reason=reason,
+                    detail="{} → {}（{}）".format(domain["name"], target.get("name"), reason),
+                )
+            )
+            dns_queued = True
+        else:
+            if not target.get("public_ip"):
+                continue
+            plan["actions"].append(
+                _action(
+                    ACTION_DNS,
+                    domain_id=domain["id"],
+                    account_id=str(target.get("id")),
+                    target_ip=target.get("public_ip"),
+                    reason=reason,
+                    detail="{} → {}（{}，实例启动中）".format(
+                        domain["name"], target.get("name"), reason
+                    ),
+                )
+            )
+            dns_queued = True
+
+        if reason == "threshold_eviction" and current is not None:
+            action = eff_exclusion(current, cfg)
+            rate = usage_rate(current) or 0.0
+            suffix = ""
+            if action == "none":
+                suffix = "；排除操作=无，只踢出、不停机，用量回落后自动恢复。"
+            plan["notifications"].append(
+                _notify(
+                    "traffic_protection",
+                    "流量保护：账户已跳出",
+                    "{} 使用率 {:.2f}% ≥ 阈值 {:.0f}%，{} 已切到 {}{}".format(
+                        current.get("name"),
+                        rate,
+                        eff_protection(current, cfg),
+                        domain["name"],
+                        target.get("name"),
+                        suffix,
+                    ),
+                )
+            )
+            plan["notifications"].append(
+                _notify(
+                    "group_change",
+                    "分组动态",
+                    group_change_body(
+                        group_name,
+                        current.get("name"),
+                        target.get("name"),
+                        reason,
+                        cfg.get("switch_mode"),
+                    ),
+                )
+            )
+            _maybe_stop_evicted(plan, current, cfg, stopped_ids, domain, now)
+        elif reason in (
+            "traffic_diff",
+            "traffic_diff_gb",
+            "fixed_time",
+            "interval_switch",
+            "dynamic_switch",
+            "daily_window",
+        ):
+            if reason == "daily_window":
+                detail = "{} → {}（当前实例 {} 不在每日开机窗口内）".format(
+                    domain["name"], target.get("name"), current.get("name") if current else "—"
+                )
+            elif reason == "traffic_diff_gb":
+                detail = "{} → {}（按流量差值切换：{:.1f} - {:.1f} = {:.1f} GB ≥ {:.0f} GB）".format(
+                    domain["name"],
+                    target.get("name"),
+                    float(current.get("used_gb") or 0.0),
+                    float(target.get("used_gb") or 0.0),
+                    float(current.get("used_gb") or 0.0) - float(target.get("used_gb") or 0.0),
+                    eff_diff_gb(current, cfg),
+                )
+            elif reason == "interval_switch":
+                detail = "{} → {}（间隔切换：每 {} 分钟，不论差值切到用量最低）".format(
+                    domain["name"], target.get("name"), effective_interval_minutes(cfg)
+                )
+            elif reason == "dynamic_switch":
+                detail = "{} → {}（动态切换：每 {} 分钟，切到剩余流量最多）".format(
+                    domain["name"], target.get("name"), effective_dynamic_interval(cfg)
+                )
+            else:
+                detail = "{} → {}（{}）".format(domain["name"], target.get("name"), reason)
+            plan["notifications"].append(_notify("dns_change", "DNS 指向变化", detail))
+            plan["notifications"].append(
+                _notify(
+                    "group_change",
+                    "分组动态",
+                    group_change_body(
+                        group_name,
+                        current.get("name") if current else "—",
+                        target.get("name"),
+                        reason,
+                        cfg.get("switch_mode"),
+                    ),
+                )
+            )
+
+        # --- idle action: stop the replaced instance after DNS moved ---
+        if (
+            dns_queued
+            and reason != "threshold_eviction"
+            and current is not None
+            and str(current.get("id")) != target_id
+            and str(current.get("id")) in pool_ids
+            and current.get("status") == "Running"
+        ):
+            idle = normalize_exclusion(cfg.get("idle_action"))
+            if idle in ("stop", "stop_charging") and str(current.get("id")) not in stopped_ids:
+                stopped_ids.add(str(current.get("id")))
+                verb = "节省停机" if idle == "stop_charging" else "停机"
+                plan["actions"].append(
+                    _action(
+                        ACTION_STOP,
+                        domain_id=domain["id"],
+                        account_id=str(current.get("id")),
+                        reason="idle",
+                        detail="{} 已被 {} 接替，闲时动作：{}".format(
+                            current.get("name"), target.get("name"), verb
+                        ),
+                        stop_charging=(idle == "stop_charging"),
+                    )
+                )
+
+    # --- keepalive sweep: start every eligible stopped standby ---
+    for account in sorted_accounts(accounts):
+        key = str(account.get("id"))
+        if key in started_ids or key in evicted:
+            continue
+        if account.get("status") != "Stopped":
+            continue
+        if not is_allocatable(account, cfg, now):
+            continue
+        if eff_recovery(account, cfg) == "keep_stopped":
+            continue
+        blocked = keepalive_blocked(account)
+        if not blocked and str(account.get("stop_reason") or "").strip().lower() == "idle":
+            blocked = "idle"
+        if blocked:
+            _record_skip(plan, account, blocked)
+            continue
+        started_ids.add(key)
+        plan["actions"].append(
+            _action(
+                ACTION_START,
+                account_id=key,
+                reason="keepalive",
+                detail="{} 已停机，保活拉起".format(account.get("name")),
+            )
+        )
+
+    if fixed_triggered:
+        plan["fixed_done_by_group"][group_name] = today
+    if interval_triggered or dynamic_triggered:
+        plan["time_switch_by_group"][group_name] = now
+    plan["summary"] = "域名 {} 个，可分配实例 {} 个，踢出 {} 个，备用 {} 个，动作 {} 条".format(
+        len(_sorted_domains(domains)),
+        len(pool),
+        len(plan["evicted_ids"]),
+        len(plan["fallback_domain_ids"]),
+        len(plan["actions"]),
+    )
+    return plan
+
+
+def _threshold_apply_all(plan, accounts, cfg, previously_evicted, now):
+    """Group-mode pass: apply exclusions for accounts evicted in any group."""
+    # Accounts already queued for a stop by a group pass must not be stopped
+    # again here, otherwise one round sends several StopInstance calls.
+    stopped_ids = {
+        str(action.get("account_id"))
+        for action in plan["actions"]
+        if action["kind"] == ACTION_STOP and action.get("account_id")
+    }
+    for account in accounts:
+        key = str(account.get("id"))
+        if key not in [str(item) for item in plan["evicted_ids"]]:
+            continue
+        rate = usage_rate(account)
+        if rate is None:
+            continue
+        action = eff_exclusion_now(account, cfg, now)
+        if action == "none" or key in stopped_ids:
+            continue
+        if account.get("status") != "Running":
+            continue
+        stopped_ids.add(key)
+        verb = "节省停机" if action == "stop_charging" else "停机"
+        plan["actions"].append(
+            _action(
+                ACTION_STOP,
+                account_id=key,
+                reason="exclusion",
+                detail="{} 使用率 {:.2f}% ≥ 阈值 {:.0f}%，阈值动作：{}".format(
+                    account.get("name"), rate, eff_protection(account, cfg), verb
+                ),
+                stop_charging=(action == "stop_charging"),
+            )
+        )
+
+
+def plan_reconcile(accounts, domains, cfg, now, groups=None, flags=None, force_dynamic=False):
+    """Entry point. ``groups=None`` keeps the legacy single-group behaviour."""
+    flags = flags or {}
+    previously_evicted = {str(item) for item in flags.get("previously_evicted") or []}
+    fixed_done_by_group = {
+        str(key): set(value) for key, value in (flags.get("fixed_done_by_group") or {}).items()
+    }
+    switch_by_group = dict(flags.get("switch_by_group") or {})
+    legacy_fixed = {str(item) for item in flags.get("fixed_done") or []}
+    legacy_switch = flags.get("last_switch_at")
+
+    if groups is None:
+        plan = plan_single(
+            accounts,
+            domains,
+            cfg,
+            now,
+            legacy_fixed,
+            legacy_switch,
+            False,
+            previously_evicted,
+            "__legacy__",
+            force_dynamic,
+        )
+        _threshold_apply_all(plan, accounts, cfg, previously_evicted, now)
+        return plan
+
+    by_group = {str(group["id"]): group for group in groups}
+    ordered_ids = sorted(by_group)
+    merged = new_plan()
+    merged["group_ids"] = ordered_ids
+    shared_stopped = set()
+
+    # Domains and accounts without a group are not part of any pool. They must
+    # still get a defined outcome, otherwise their DNS record silently keeps
+    # pointing at a stale IP forever.
+    orphan_domains = [
+        d for d in domains if not str(d.get("group_id") or "").strip()
+    ]
+    for domain in orphan_domains:
+        if not domain.get("enabled"):
+            continue
+        merged["fallback_domain_ids"].append(domain["id"])
+        if not domain.get("fallback_active"):
+            merged["actions"].append(
+                _action(
+                    ACTION_DNS_FALLBACK,
+                    domain_id=domain["id"],
+                    target_ip=cfg["fallback_address"],
+                    reason="ungrouped",
+                    detail="{} 未加入分组，切备用地址 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
+            merged["notifications"].append(
+                _notify(
+                    "fallback",
+                    "未分组域名已切备用",
+                    "{} 未加入任何分组，已指向 {}".format(
+                        domain["name"], cfg["fallback_address"]
+                    ),
+                )
+            )
+    for group_id in ordered_ids:
+        group = by_group[group_id]
+        gcfg = group_config(group, cfg)
+        group_accounts = [a for a in accounts if _account_in_group(a, group_id)]
+        group_domains = [d for d in domains if str(d.get("group_id") or "") == group_id]
+        if not group_accounts and not group_domains:
+            continue
+        if group.get("paused"):
+            for domain in group_domains:
+                if not domain.get("enabled"):
+                    continue
+                merged["paused_domain_ids"].append(domain["id"])
+                if domain.get("current_ip") != "0.0.0.0":
+                    merged["actions"].append(
+                        _action(
+                            ACTION_DNS,
+                            domain_id=domain["id"],
+                            target_ip="0.0.0.0",
+                            reason="group_paused",
+                            detail="分组 {} 已暂停，{} 指向 0.0.0.0".format(
+                                group["name"], domain["name"]
+                            ),
+                        )
+                    )
+            continue
+        sub = plan_single(
+            group_accounts,
+            group_domains,
+            gcfg,
+            now,
+            fixed_done_by_group.get(group_id, set()),
+            switch_by_group.get(group_id),
+            True,
+            previously_evicted,
+            group["name"],
+            force_dynamic,
+            shared_stopped,
+        )
+        merged["assignments"].update(sub["assignments"])
+        merged["actions"].extend(sub["actions"])
+        merged["notifications"].extend(sub["notifications"])
+        merged["evicted_ids"].extend(sub["evicted_ids"])
+        # An account can belong to several groups; keep the list unique so the
+        # summary count and per-account handling stay accurate.
+        merged["evicted_ids"] = list(dict.fromkeys(merged["evicted_ids"]))
+        merged["fallback_domain_ids"].extend(sub["fallback_domain_ids"])
+        merged["keepalive_skipped"].extend(sub["keepalive_skipped"])
+        merged["fixed_done_by_group"].update(sub["fixed_done_by_group"])
+        merged["time_switch_by_group"].update(sub["time_switch_by_group"])
+        merged["interval_anchor_by_group"].update(sub["interval_anchor_by_group"])
+
+    _threshold_apply_all(merged, accounts, cfg, previously_evicted, now)
+    enabled_count = len([domain for domain in domains if domain.get("enabled")])
+    allocatable = len([a for a in accounts if is_allocatable(a, cfg, now)])
+    merged["summary"] = "分组 {} 个，域名 {} 个，可分配实例 {} 个，踢出 {} 个，备用 {} 个，动作 {} 条".format(
+        len(groups),
+        enabled_count,
+        allocatable,
+        len(merged["evicted_ids"]),
+        len(merged["fallback_domain_ids"]),
+        len(merged["actions"]),
+    )
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# execution
+# ---------------------------------------------------------------------------
+
+
+def execution_order(actions):
+    """start -> dns/dns_fallback -> stop, so stop is always last."""
+    rank = {ACTION_START: 0, ACTION_DNS: 1, ACTION_DNS_FALLBACK: 1, ACTION_DNS_RESTORE: 1, ACTION_STOP: 2}
+    return sorted(actions, key=lambda item: rank.get(item["kind"], 1))
+
+
+def execute_plan(plan, accounts, domains, cloud, dns_ops, notify=None, dry_run=False):
+    """Run a plan. Each action failure is recorded; the round continues."""
+    by_account = {str(item.get("id")): item for item in accounts}
+    by_domain = {item["id"]: item for item in domains}
+    report = {"executed": [], "failed": [], "dry_run": bool(dry_run), "summary": plan.get("summary", "")}
+    if dry_run:
+        report["planned"] = [dict(action) for action in plan.get("actions", [])]
+        return report
+
+    started = set()
+    stopped = set()
+    for action in execution_order(plan.get("actions", [])):
+        kind = action["kind"]
+        try:
+            if kind == ACTION_START:
+                account = by_account.get(str(action.get("account_id")))
+                if account is None:
+                    raise CdtEngineError("账目不存在: {}".format(action.get("account_id")))
+                key = str(account.get("id"))
+                if key in started:
+                    continue
+                cloud.start(account)
+                started.add(key)
+                report["executed"].append(action["detail"] or "开机 {}".format(account.get("name")))
+            elif kind == ACTION_STOP:
+                account = by_account.get(str(action.get("account_id")))
+                if account is None:
+                    raise CdtEngineError("账目不存在: {}".format(action.get("account_id")))
+                key = str(account.get("id"))
+                if key in stopped:
+                    continue
+                cloud.stop(account, bool(action.get("stop_charging")))
+                stopped.add(key)
+                report["executed"].append(action["detail"] or "关机 {}".format(account.get("name")))
+            elif kind in (ACTION_DNS, ACTION_DNS_FALLBACK, ACTION_DNS_RESTORE):
+                domain = by_domain.get(action.get("domain_id"))
+                if domain is None:
+                    raise CdtEngineError("域名不存在: {}".format(action.get("domain_id")))
+                changed, detail = dns_ops.set_record(
+                    domain, action.get("target_ip") or "", action.get("reason") or ""
+                )
+                report["executed"].append(
+                    detail or "{} → {}".format(domain.get("name"), action.get("target_ip"))
+                )
+        except Exception as exc:  # one action never aborts the round
+            report["failed"].append(
+                {
+                    "kind": kind,
+                    "detail": action.get("detail", ""),
+                    "error": str(exc)[:300],
+                }
+            )
+    if notify is not None:
+        for item in plan.get("notifications", []):
+            try:
+                notify(item["event"], item["title"], item["body"])
+            except Exception:
+                continue
+    return report
+
+
+def threshold_alarm(account, cfg):
+    """Return an alarm body when usage first lands in [80%, threshold)."""
+    rate = usage_rate(account)
+    if rate is None:
+        return None
+    threshold = eff_protection(account, cfg)
+    if rate < THRESHOLD_ALARM_PCT or rate >= threshold:
+        return None
+    return "{} 使用率 {:.2f}% 已达到 {:.0f}%，阈值 {:.0f}%（已用 {:.2f} / {:.0f} G），请注意流量余量".format(
+        account.get("name"),
+        rate,
+        THRESHOLD_ALARM_PCT,
+        threshold,
+        float(account.get("used_gb") or 0.0),
+        to_float(account.get("quota_gb"), 0.0),
+    )
+
+
+def apply_assignments_to_config(config, plan, accounts, domains, now=None):
+    """Persist assignment results back onto ``config["domains"]``.
+
+    ``current_ip`` is only written when the target instance has a known
+    public IP; a pending DNS action therefore leaves the old value until
+    the next round reads the real record back.
+    """
+    account_ip = {str(item.get("id")): str(item.get("public_ip") or "") for item in accounts}
+    assignments = plan.get("assignments") or {}
+    fallback_ids = set(plan.get("fallback_domain_ids") or [])
+    paused_ids = set(plan.get("paused_domain_ids") or [])
+    views_by_name = {}
+    for view in domains:
+        views_by_name.setdefault(view["name"].lower(), []).append(view)
+    entries = config.get("domains")
+    if not isinstance(entries, list):
+        return config
+    for entry in entries:
+        name = str(entry.get("name") or "").lower()
+        views = views_by_name.get(name) or []
+        view = views[0] if views else None
+        if view is None:
+            continue
+        domain_id = view["id"]
+        target = assignments.get(domain_id)
+        if target:
+            entry["current_account_id"] = target
+            entry["fallback_active"] = False
+            ip = account_ip.get(str(target)) or ""
+            if ip:
+                entry["current_ip"] = ip
+        elif domain_id in fallback_ids:
+            entry["current_account_id"] = None
+            entry["fallback_active"] = True
+            entry["current_ip"] = ""
+        elif domain_id in paused_ids:
+            entry["fallback_active"] = False
+    if now is not None:
+        config["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+    return config
+
+
+def _parse_anchor(value):
+    """State round-trips datetimes as ISO strings; turn them back into aware
+    datetimes so interval arithmetic does not blow up on the second round."""
+    if isinstance(value, dt.datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+    return parsed
+
+
+def state_flags(state):
+    """Extract reconciliation flags from persisted daemon state."""
+    cdt = state.get("cdt") if isinstance(state, dict) else None
+    if not isinstance(cdt, dict):
+        return {}
+    anchors = {}
+    for name, value in (cdt.get("interval_anchor_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            anchors[str(name)] = parsed
+    switches = {}
+    for name, value in (cdt.get("switch_by_group") or {}).items():
+        parsed = _parse_anchor(value)
+        if parsed is not None:
+            switches[str(name)] = parsed
+    fixed = {}
+    for name, value in (cdt.get("fixed_done_by_group") or {}).items():
+        if isinstance(value, str) and value.strip():
+            fixed[str(name)] = value.strip()
+    return {
+        "fixed_done_by_group": fixed,
+        "switch_by_group": switches,
+        "interval_anchor_by_group": anchors,
+        "previously_evicted": cdt.get("evicted_ids") or [],
+    }
+
+
+def persist_plan_state(state, plan, now):
+    """Write anchors/flags back into the daemon state dict."""
+    if not isinstance(state, dict):
+        return state
+    cdt = state.setdefault("cdt", {})
+    if not isinstance(cdt, dict):
+        cdt = {}
+        state["cdt"] = cdt
+    key_map = {
+        "fixed_done_by_group": "fixed_done_by_group",
+        "time_switch_by_group": "switch_by_group",
+        "interval_anchor_by_group": "interval_anchor_by_group",
+    }
+    for plan_key, state_key in key_map.items():
+        merged = dict(cdt.get(state_key) or {})
+        for name, value in (plan.get(plan_key) or {}).items():
+            merged[str(name)] = (
+                value.isoformat(timespec="seconds") if isinstance(value, dt.datetime) else value
+            )
+        cdt[state_key] = merged
+    cdt["evicted_ids"] = list(plan.get("evicted_ids") or [])
+    cdt["last_planned_at"] = now.isoformat(timespec="seconds")
+    cdt["last_summary"] = plan.get("summary", "")
+    return state
+__AG_CDT_ENGINE_EOF__
+    cat > "$APP_DIR/cdt_panel.py" <<'__AG_CDT_PANEL_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Runtime glue for flow scheduling: refresh, reconcile, DDNS, EIP swap.
+
+The pure decision logic lives in :mod:`cdt_engine`. This module is the
+part that talks to Aliyun and Cloudflare and persists results:
+``config["accounts"]`` carries the live values, ``config["domains"]`` the
+current DNS target, ``state["cdt"]`` the anchors and eviction memory.
+"""
+
+import datetime as dt
+import hashlib
+
+import aliyun_rpc
+import cdt_engine
+import ddns
+import notify_templates
+
+
+BILLING_CACHE_SECONDS = 3600
+STATUS_CONCURRENCY_LIMIT = 100
+
+
+class CdtPanelError(RuntimeError):
+    pass
+
+
+def _credential_key(account):
+    raw = "{}\0{}".format(
+        str(account.get("access_key_id") or account.get("ak") or "").strip(),
+        str(account.get("access_key_secret") or account.get("sk") or "").strip(),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _account_credentials(account):
+    ak = str(account.get("access_key_id") or account.get("ak") or "").strip()
+    sk = str(account.get("access_key_secret") or account.get("sk") or "").strip()
+    if not ak or not sk:
+        raise CdtPanelError("实例 {} 缺少 AccessKey".format(account.get("name") or account.get("id")))
+    return ak, sk
+
+
+def client_for(account, opener=None, sleep=None):
+    ak, sk = _account_credentials(account)
+    return aliyun_rpc.RpcClient(
+        ak,
+        sk,
+        region=str(account.get("region") or "cn-hongkong"),
+        opener=opener,
+        sleep=sleep,
+    )
+
+
+def _now():
+    return dt.datetime.now().astimezone()
+
+
+def configured_accounts(config):
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        # Fall back to the classic per-instance list so an upgraded config
+        # keeps working before the panel page is opened.
+        accounts = []
+        for index, user in enumerate(config.get("users") or []):
+            accounts.append(
+                {
+                    "id": str(user.get("instance_id") or index),
+                    "name": str(user.get("name") or user.get("instance_id") or ""),
+                    "access_key_id": str(user.get("ak") or ""),
+                    "access_key_secret": str(user.get("sk") or ""),
+                    "region": str(user.get("region") or ""),
+                    "instance_id": str(user.get("instance_id") or ""),
+                    "site": "cn",
+                }
+            )
+        config["accounts"] = accounts
+    if not isinstance(config.get("domains"), list):
+        config["domains"] = []
+    if not isinstance(config.get("groups"), list):
+        config["groups"] = []
+    return accounts
+
+
+def account_view(account, cdt):
+    groups = account.get("group_ids")
+    if groups is None and account.get("group"):
+        groups = [account["group"]]
+    return cdt_engine.build_account_view(account, cdt, groups or [])
+
+
+# ---------------------------------------------------------------------------
+# cloud refresh
+# ---------------------------------------------------------------------------
+
+
+def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=None):
+    """Refresh traffic / status / IP / billing for every account.
+
+    Returns ``{"updated": int, "errors": [str], "billing_errors": [str]}``.
+    Errors are per account and never abort the whole refresh.
+    """
+    accounts = configured_accounts(config)
+    now = now or _now()
+    report = {"updated": 0, "errors": [], "billing_errors": []}
+
+    traffic_cache = {}
+    status_cache = {}
+    clients = {}
+
+    for account in accounts:
+        key = _credential_key(account)
+        try:
+            client = clients.get(key)
+            if client is None:
+                client = client_for(account, opener=opener, sleep=sleep)
+                clients[key] = client
+        except CdtPanelError as exc:
+            report["errors"].append(str(exc))
+            account["status"] = account.get("status") or ""
+            continue
+
+        # --- traffic (account level, one call per credential) ---
+        if key not in traffic_cache:
+            try:
+                traffic_cache[key] = (client.cdt_traffic_gb(), None)
+            except Exception as exc:
+                traffic_cache[key] = (None, exc)
+        traffic, error = traffic_cache[key]
+        if error is not None:
+            report["errors"].append(
+                "{} CDT 流量查询失败：{}".format(account.get("name"), aliyun_rpc.brief_error(error))
+            )
+        else:
+            account["traffic_gb"] = round(float(traffic), 4)
+
+        # --- status + public IP (one call per credential + region) ---
+        status_key = (key, str(account.get("region") or ""))
+        status_cache.setdefault(status_key, []).append(account)
+        report["updated"] += 1
+
+        # --- billing ---
+        if not cdt_engine.to_bool(account.get("billing_enabled"), True):
+            account["billing"] = None
+            continue
+        bill_key = "{}|{}".format(key, aliyun_rpc.currency_for_site(account.get("site")))
+        cached = (billing_cache or {}).get(bill_key)
+        if cached and _cache_fresh(cached, now):
+            account["billing"] = dict(cached.get("value") or {})
+            continue
+        try:
+            value = client.billing(currency=aliyun_rpc.currency_for_site(account.get("site")))
+        except Exception as exc:
+            account["billing"] = _previous_billing(account)
+            report["billing_errors"].append(
+                "{} 账单查询失败：{}".format(account.get("name"), aliyun_rpc.brief_error(exc))
+            )
+            continue
+        account["billing"] = value
+        if billing_cache is not None:
+            billing_cache[bill_key] = {"at": now.isoformat(timespec="seconds"), "value": value}
+
+    # batch status per credential + region
+    for (key, region), batch in status_cache.items():
+        ids = [str(item.get("instance_id") or "") for item in batch if item.get("instance_id")]
+        if not ids:
+            continue
+        client = clients.get(key)
+        if client is None:
+            continue
+        try:
+            result = client.describe_instances(ids, region=region or None)
+        except Exception as exc:
+            report["errors"].append(
+                "ECS 状态查询失败（{} / {}）：{}".format(
+                    batch[0].get("name"), region, aliyun_rpc.brief_error(exc)
+                )
+            )
+            continue
+        for account in batch:
+            info = result.get(str(account.get("instance_id") or ""))
+            if not info:
+                account["status"] = "Unknown"
+                report["errors"].append(
+                    "实例 {} 在区域 {} 未找到".format(
+                        account.get("instance_id"), region or account.get("region")
+                    )
+                )
+                continue
+            account["status"] = info["status"]
+            if info.get("public_ip"):
+                account["public_ip"] = info["public_ip"]
+            if info.get("instance_type"):
+                account["instance_type"] = info["instance_type"]
+            if info.get("zone_id"):
+                account["zone_id"] = info["zone_id"]
+            account["last_seen_at"] = now.isoformat(timespec="seconds")
+
+    return report
+
+
+def _cache_fresh(entry, now):
+    try:
+        at = dt.datetime.fromisoformat(str(entry.get("at")))
+    except (TypeError, ValueError):
+        return False
+    return (now - at).total_seconds() < BILLING_CACHE_SECONDS
+
+
+def _previous_billing(account):
+    value = account.get("billing")
+    return value if isinstance(value, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# DDNS
+# ---------------------------------------------------------------------------
+
+
+def ddns_client(config, opener=None, sleep=None):
+    cdt = cdt_engine.cdt_config(config)
+    token = str(cdt.get("cloudflare_token") or "").strip()
+    if not token:
+        raise CdtPanelError("Cloudflare API Token 未配置")
+    return ddns.CloudflareClient(token, opener=opener, sleep=sleep)
+
+
+def sync_domain(config, domain_entry, new_ip, client=None):
+    """Point one configured domain at ``new_ip``; returns the DDNS result."""
+    cdt = cdt_engine.cdt_config(config)
+    client = client or ddns_client(config)
+    cached = domain_entry.get("ddns_cache")
+    if not isinstance(cached, dict):
+        cached = {}
+    if cdt.get("cloudflare_zone"):
+        cached.setdefault("zone", cdt["cloudflare_zone"])
+    target = str(new_ip or "")
+    record_type = str(domain_entry.get("record_type") or "A").upper()
+    # A/AAAA cannot hold the hostname fallback address. Fall back to a CNAME
+    # write for this domain instead of failing every round with invalid_ip.
+    if not ddns.is_valid_target(target, record_type) and ddns.is_valid_target(target, "CNAME"):
+        record_type = "CNAME"
+    result = client.sync(
+        str(domain_entry.get("name") or ""),
+        target,
+        zone=str(domain_entry.get("zone") or ""),
+        record_type=record_type,
+        ttl=cdt_engine.to_int(domain_entry.get("ttl"), 1) or 1,
+        proxied=cdt_engine.to_bool(domain_entry.get("proxied"), False),
+        cached=cached,
+    )
+    if result.get("status") in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
+        if result.get("zone_id") or result.get("record_id"):
+            domain_entry["ddns_cache"] = {
+                "zone": str(domain_entry.get("zone") or cached.get("zone") or ""),
+                "zone_id": result.get("zone_id") or cached.get("zone_id", ""),
+                "record_id": result.get("record_id") or cached.get("record_id", ""),
+            }
+        if result.get("status") == ddns.STATUS_SYNCED:
+            domain_entry["current_ip"] = target
+            domain_entry["last_synced_at"] = _now().isoformat(timespec="seconds")
+    return result
+
+
+def domain_by_id(config, domain_id):
+    views = cdt_engine.build_domain_views(config)
+    for view in views:
+        if view["id"] == domain_id:
+            for entry in config.get("domains") or []:
+                if str(entry.get("name") or "").lower() == view["name"].lower():
+                    return entry, view
+    return None, None
+
+
+def sync_plan_domains(config, plan, accounts, client=None, opener=None, sleep=None):
+    """Execute every DNS action in a plan; returns per-domain results."""
+    results = []
+    views = cdt_engine.build_domain_views(config)
+    by_id = {view["id"]: view for view in views}
+    account_ip = {str(a.get("id")): str(a.get("public_ip") or "") for a in accounts}
+    if client is None:
+        try:
+            client = ddns_client(config, opener=opener, sleep=sleep)
+        except CdtPanelError as exc:
+            client = None
+            client_error = str(exc)
+        else:
+            client_error = ""
+    else:
+        client_error = ""
+    for action in plan.get("actions") or []:
+        if action["kind"] not in (
+            cdt_engine.ACTION_DNS,
+            cdt_engine.ACTION_DNS_FALLBACK,
+            cdt_engine.ACTION_DNS_RESTORE,
+        ):
+            continue
+        view = by_id.get(action.get("domain_id"))
+        if view is None:
+            continue
+        entry = None
+        for candidate in config.get("domains") or []:
+            if str(candidate.get("name") or "").lower() == view["name"].lower():
+                entry = candidate
+                break
+        if entry is None:
+            continue
+        target_ip = str(action.get("target_ip") or "")
+        if not target_ip and action.get("account_id"):
+            target_ip = account_ip.get(str(action["account_id"]), "")
+        if client is None:
+            results.append(
+                {
+                    "domain": view["name"],
+                    "status": ddns.STATUS_FAILED,
+                    "detail": client_error or "Cloudflare 未配置",
+                    "ip": target_ip,
+                }
+            )
+            continue
+        result = sync_domain(config, entry, target_ip, client=client)
+        result["domain"] = view["name"]
+        result["reason"] = action.get("reason", "")
+        results.append(result)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# EIP replacement
+# ---------------------------------------------------------------------------
+
+
+def replace_eip(account, config, opener=None, sleep=None, notify=None):
+    """Swap one instance's EIP with full rollback.
+
+    Sequence: allocate new -> unbind old -> wait -> bind new -> copy
+    bandwidth -> refresh IP -> DNS -> share-bandwidth package -> release
+    old. Any failure before DNS rolls back; after DNS it only warns.
+    """
+    instance_id = str(account.get("instance_id") or "")
+    if not instance_id:
+        raise CdtPanelError("实例 ID 为空，无法更换 EIP")
+    if aliyun_rpc.is_swas_instance_id(instance_id):
+        raise CdtPanelError("轻量应用服务器没有 EIP，不能更换 EIP")
+    client = client_for(account, opener=opener, sleep=sleep)
+    name = str(account.get("name") or instance_id)
+
+    old = client.describe_eip_for_instance(instance_id)
+    if not old or not old.get("allocation_id") or not old.get("ip"):
+        raise CdtPanelError("该实例当前未绑定 EIP，不能更换 EIP")
+    old_ip = old["ip"]
+    old_allocation = old["allocation_id"]
+    old_bandwidth = old.get("bandwidth") or 0
+    old_package = old.get("bandwidth_package_id") or ""
+
+    allocation = client.allocate_eip()
+    new_ip = allocation["ip"]
+    new_allocation = allocation["allocation_id"]
+    state = {"old_unbound": False, "new_bound": False}
+
+    def rollback(reason):
+        notes = []
+        if state["new_bound"]:
+            try:
+                client.unassociate_eip(new_allocation, instance_id)
+                notes.append("新 EIP 已解绑")
+                client.wait_eip_unassociated(instance_id)
+            except Exception:
+                notes.append("新 EIP 解绑失败")
+        try:
+            client.release_eip(new_allocation)
+            notes.append("新 EIP 已释放")
+        except Exception:
+            notes.append("新 EIP 释放失败，请到阿里云控制台手动释放")
+        if state["old_unbound"]:
+            try:
+                client.associate_eip(old_allocation, instance_id)
+                notes.append("旧 EIP {} 已重新绑回，实例恢复使用旧 IP".format(old_ip))
+            except Exception:
+                notes.append(
+                    "旧 EIP {} 未释放但已解绑，实例当前无公网 IP，请手动处理".format(old_ip)
+                )
+        else:
+            notes.append("旧 EIP {} 未动，实例仍使用旧 IP".format(old_ip))
+        note = "；".join(notes)
+        detail = notify_templates.eip_rollback_text(name, reason, note)
+        if notify is not None:
+            try:
+                notify("eip_replace", "更换 EIP 失败", detail)
+            except Exception:
+                pass
+        raise CdtPanelError(detail)
+
+    try:
+        client.unassociate_eip(old_allocation, instance_id)
+        state["old_unbound"] = True
+        client.wait_eip_unassociated(instance_id)
+    except CdtPanelError as exc:
+        rollback("解绑旧 EIP 失败：{}".format(exc))
+    except Exception as exc:
+        rollback("解绑旧 EIP 失败：{}".format(aliyun_rpc.brief_error(exc)))
+
+    try:
+        client.associate_eip(new_allocation, instance_id)
+        state["new_bound"] = True
+    except Exception as exc:
+        rollback("绑定新 EIP 失败：{}".format(aliyun_rpc.brief_error(exc)))
+
+    if old_bandwidth:
+        try:
+            client.set_eip_bandwidth(new_allocation, int(old_bandwidth))
+        except Exception as exc:
+            rollback("设置新 EIP 带宽失败：{}".format(aliyun_rpc.brief_error(exc)))
+
+    try:
+        info = client.describe_instances([instance_id]).get(instance_id) or {}
+    except Exception as exc:
+        rollback("刷新实例 IP 失败：{}".format(aliyun_rpc.brief_error(exc)))
+        info = {}
+    public_ip = str(info.get("public_ip") or "")
+    if public_ip != new_ip:
+        rollback("刷新后实例 IP 仍为 {}，不是新 EIP {}".format(public_ip or "空", new_ip))
+
+    # Deliberately not written to the account yet: if the DNS step below fails
+    # we roll back and the stored IP must still describe the old EIP.
+    dns_domains = []
+    dns_error = ""
+    for entry in config.get("domains") or []:
+        if str(entry.get("current_account_id") or "") != str(account.get("id") or ""):
+            continue
+        try:
+            result = sync_domain(config, entry, new_ip)
+        except Exception as exc:
+            dns_error = "DNS 同步失败：{} 未指向新 IP {}（{}）".format(
+                entry.get("name"), new_ip, aliyun_rpc.brief_error(exc)
+            )
+            break
+        if result.get("status") in (ddns.STATUS_SYNCED, ddns.STATUS_UNCHANGED):
+            dns_domains.append(str(entry.get("name") or ""))
+        else:
+            dns_error = "DNS 同步失败：{} 未指向新 IP {}（{}）".format(
+                entry.get("name"), new_ip, result.get("detail", result.get("status"))
+            )
+            break
+    if dns_error:
+        rollback(dns_error)
+
+    # DNS now points at the new EIP, so the account record can follow.
+    account["public_ip"] = new_ip
+    account["eip_allocation_id"] = new_allocation
+
+    warnings = []
+    package_note = ""
+    if old_package:
+        try:
+            client.remove_eip_from_package(old_package, old_allocation)
+        except Exception as exc:
+            warnings.append(
+                "旧 EIP 移出共享带宽包失败（{}），请手动移出".format(aliyun_rpc.brief_error(exc))
+            )
+        try:
+            client.add_eip_to_package(old_package, new_allocation)
+            package_note = "；新 EIP 已加入共享带宽包 {}".format(old_package)
+        except Exception as exc:
+            warnings.append(
+                "新 EIP 加入共享带宽包失败（{}），请手动加入".format(aliyun_rpc.brief_error(exc))
+            )
+
+    try:
+        client.release_eip(old_allocation)
+    except Exception as exc:
+        warnings.append(
+            "旧 EIP {} 释放失败（{}），请手动释放".format(old_ip, aliyun_rpc.brief_error(exc))
+        )
+
+    warning = "；".join(warnings)
+    detail = notify_templates.eip_replace_text(
+        name, old_ip, new_ip, dns_domains, package_note, warning
+    )
+    if notify is not None:
+        try:
+            notify("eip_replace", "EIP 已更换", detail)
+        except Exception:
+            pass
+    return {
+        "old_ip": old_ip,
+        "new_ip": new_ip,
+        "dns_domains": dns_domains,
+        "warning": warning,
+        "detail": detail,
+    }
+
+
+# ---------------------------------------------------------------------------
+# one reconciliation round
+# ---------------------------------------------------------------------------
+
+
+def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry_run=False):
+    """Refresh, reconcile, execute, sync DNS. Returns a result dict."""
+    cdt = cdt_engine.cdt_config(config)
+    now = now or _now()
+    accounts_cfg = configured_accounts(config)
+    billing_cache = (state.get("cdt") or {}).get("billing") if isinstance(state, dict) else None
+    if not isinstance(billing_cache, dict):
+        billing_cache = {}
+
+    # A dry run still has to read traffic/status to build a meaningful plan;
+    # what it must not do is persist anything or touch the cloud's state.
+    refresh = refresh_accounts(
+        config, opener=opener, sleep=sleep, now=now, billing_cache=billing_cache
+    )
+    if isinstance(state, dict):
+        cdt_state = state.setdefault("cdt", {})
+        if isinstance(cdt_state, dict):
+            cdt_state["billing"] = billing_cache
+            cdt_state["last_refresh_at"] = now.isoformat(timespec="seconds")
+            cdt_state["refresh_errors"] = list(refresh["errors"])
+
+    if not cdt.get("enabled"):
+        return {
+            "enabled": False,
+            "dry_run": dry_run,
+            "summary": "CDT 调度未启用",
+            "refresh": refresh,
+            "plan": None,
+            "execution": None,
+            "ddns": [],
+            "alarms": [],
+        }
+
+    groups = cdt_engine.build_group_views(config, cdt)
+    account_views = [account_view(account, cdt) for account in accounts_cfg]
+    domains = cdt_engine.build_domain_views(config)
+    flags = cdt_engine.state_flags(state)
+
+    # No groups configured means one implicit pool: use the legacy path so
+    # every account and domain is scheduled by the global settings.
+    use_groups = groups if groups and cdt.get("use_groups", True) else None
+    plan = cdt_engine.plan_reconcile(
+        account_views, domains, cdt, now, groups=use_groups, flags=flags
+    )
+
+    class _Cloud:
+        def start(self, account):
+            entry = _entry_for(account["id"])
+            client_for(entry, opener=opener, sleep=sleep).start_instance(
+                entry.get("instance_id")
+            )
+
+        def stop(self, account, stop_charging):
+            entry = _entry_for(account["id"])
+            client_for(entry, opener=opener, sleep=sleep).stop_instance(
+                entry.get("instance_id"), stop_charging=stop_charging
+            )
+
+    lookup = {str(account.get("id")): account for account in accounts_cfg}
+
+    def _entry_for(account_id):
+        return lookup[str(account_id)]
+
+    class _Dns:
+        def set_record(self, domain, ip, reason):
+            entry = None
+            for candidate in config.get("domains") or []:
+                if str(candidate.get("name") or "").lower() == domain["name"].lower():
+                    entry = candidate
+                    break
+            if entry is None:
+                return False, "域名 {} 未在配置中找到".format(domain["name"])
+            result = sync_domain(config, entry, ip)
+            if result.get("status") == ddns.STATUS_SYNCED:
+                return True, "{} → {}（{}）".format(domain["name"], ip, result.get("status"))
+            if result.get("status") == ddns.STATUS_UNCHANGED:
+                return False, "{} 已是 {}（跳过）".format(domain["name"], ip)
+            return False, "{} → {} 失败：{}".format(
+                domain["name"], ip, result.get("detail", result.get("status"))
+            )
+
+    execution = cdt_engine.execute_plan(
+        plan,
+        account_views,
+        domains,
+        _Cloud(),
+        _Dns(),
+        notify=(lambda event, title, body: notify(event, title, body)) if notify else None,
+        dry_run=dry_run,
+    )
+
+    alarms = []
+    # A dry run is a read-only rehearsal: it may compute alarms but must not
+    # re-arm them, push messages, or persist anything.
+    if dry_run:
+        for account in account_views:
+            body = cdt_engine.threshold_alarm(account, cdt)
+            if body:
+                alarms.append(body)
+        return {
+            "enabled": True,
+            "dry_run": True,
+            "summary": plan.get("summary", ""),
+            "refresh": refresh,
+            "plan": plan,
+            "execution": execution,
+            "alarms": alarms,
+            "groups": groups,
+        }
+
+    cdt_state = state.setdefault("cdt", {}) if isinstance(state, dict) else {}
+    if not isinstance(cdt_state, dict):
+        cdt_state = {}
+        if isinstance(state, dict):
+            state["cdt"] = cdt_state
+    alarm_armed = set(str(item) for item in (cdt_state.get("threshold_alarm_armed") or []))
+    for account in account_views:
+        body = cdt_engine.threshold_alarm(account, cdt)
+        key = str(account.get("id"))
+        rate = cdt_engine.usage_rate(account)
+        if body:
+            alarms.append(body)
+            # Re-arm only after the usage falls back under the alarm line, so a
+            # crossing is reported once instead of every cycle.
+            if key not in alarm_armed:
+                alarm_armed.add(key)
+                if notify is not None and cdt.get("notify_threshold_alarm", True):
+                    try:
+                        notify("threshold_alarm", "流量告警", body)
+                    except Exception:
+                        pass
+        elif rate is not None and rate < cdt_engine.THRESHOLD_ALARM_PCT:
+            alarm_armed.discard(key)
+    if isinstance(state, dict):
+        cdt_state["threshold_alarm_armed"] = sorted(alarm_armed)
+
+    cdt_engine.apply_assignments_to_config(config, plan, account_views, domains, now)
+    cdt_engine.persist_plan_state(state, plan, now)
+
+    return {
+        "enabled": True,
+        "dry_run": dry_run,
+        "summary": plan.get("summary", ""),
+        "refresh": refresh,
+        "plan": plan,
+        "execution": execution,
+        "alarms": alarms,
+        "groups": groups,
+    }
+
+
+def build_report_accounts(config, evicted_ids=None):
+    """Account rows for the daily report, mirroring the panel's fields.
+
+    ``evicted_ids`` comes from the daemon state so the report can print
+    「超阈值已跳出」 for accounts currently out of the pool.
+    """
+    cdt = cdt_engine.cdt_config(config)
+    evicted = {str(item) for item in (evicted_ids or [])}
+    rows = []
+    for account in configured_accounts(config):
+        view = account_view(account, cdt)
+        rate = cdt_engine.usage_rate(view)
+        billing = account.get("billing") if isinstance(account.get("billing"), dict) else {}
+        rows.append(
+            {
+                "name": view["name"],
+                "status": view["status"],
+                "public_ip": view["public_ip"],
+                "traffic_used_gb": view["used_gb"],
+                "quota_gb": view["quota_gb"],
+                "usage_rate": rate,
+                "billing_cost": billing.get("cost"),
+                "billing_currency": billing.get("currency") or "",
+                "billing_balance": billing.get("balance"),
+                "billing_balance_currency": billing.get("balance_currency") or "",
+                "evicted": str(view["id"]) in evicted,
+            }
+        )
+    return rows
+
+
+def daily_report_chunks(config, now=None, state=None):
+    now = now or _now()
+    evicted_ids = []
+    if isinstance(state, dict):
+        cdt_state = state.get("cdt")
+        if isinstance(cdt_state, dict):
+            evicted_ids = cdt_state.get("evicted_ids") or []
+    accounts = build_report_accounts(config, evicted_ids)
+    site_name = cdt_engine.cdt_config(config).get("site_name") or "AliCloud"
+    return notify_templates.build_daily_report(
+        accounts, now.strftime("%Y-%m-%d"), site_name
+    )
+__AG_CDT_PANEL_EOF__
+    cat > "$APP_DIR/cdt_actions.py" <<'__AG_CDT_ACTIONS_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Management operations for CDT flow scheduling (accounts/groups/domains).
+
+Split from :mod:`web_actions` because the scheduling surface is large and
+changes independently; the panel and the bot both call into here.
+"""
+
+import aliyun_rpc
+import cdt_engine
+import cdt_panel
+
+
+class CdtActionError(RuntimeError):
+    def __init__(self, message, status=400, details=None):
+        super().__init__(message)
+        self.status = status
+        self.details = details
+
+
+EXTRA_ACCOUNT_NUMBERS = {
+    "quota_gb": (1.0, 100000.0),
+    "priority": (0, 10000),
+}
+ACCOUNT_OVERRIDES = {
+    "protection_threshold_pct": (1.0, 100.0),
+    "switch_diff_pct": (0.0, 100.0),
+    "switch_diff_gb": (0.0, 100000.0),
+}
+GROUP_NUMBERS = {
+    "interval_hours": (0, 24),
+    "custom_interval_minutes": (0, 1440),
+    "switch_diff_pct": (0.0, 100.0),
+    "switch_diff_gb": (0.0, 100000.0),
+    "dynamic_interval_minutes": (30, 1440),
+}
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_text(data, name, current="", label=None):
+    value = str(data.get(name, current) or "").strip()
+    if not value:
+        raise CdtActionError("{}不能为空".format(label or name))
+    return value
+
+
+def _resolve_index(index, rows, label):
+    """Validate an edit index. ``None`` means create; anything else must
+    address an existing row, so a negative index cannot silently hit the
+    last entry and overwrite it."""
+    if index is None:
+        return None
+    try:
+        value = int(index)
+    except (TypeError, ValueError):
+        raise CdtActionError("{}序号无效".format(label))
+    if value < 0 or value >= len(rows):
+        raise CdtActionError("{}序号无效: {}".format(label, index), 404)
+    return value
+
+
+def _keep_secret(data, name, current=""):
+    value = str(data.get(name, "") or "").strip()
+    return value or str(current or "").strip()
+
+
+def _bool(data, name, current):
+    value = data.get(name, current)
+    if not isinstance(value, bool):
+        raise CdtActionError("{}必须是布尔值".format(name))
+    return value
+
+
+def _number(data, name, current, minimum, maximum):
+    try:
+        value = float(data.get(name, current))
+    except (TypeError, ValueError):
+        raise CdtActionError("{}必须是数字".format(name))
+    if value < minimum or value > maximum:
+        raise CdtActionError("{}必须在 {} 到 {} 之间".format(name, minimum, maximum))
+    return value
+
+
+def _integer(data, name, current, minimum, maximum):
+    try:
+        value = int(float(data.get(name, current)))
+    except (TypeError, ValueError):
+        raise CdtActionError("{}必须是整数".format(name))
+    if value < minimum or value > maximum:
+        raise CdtActionError("{}必须在 {} 到 {} 之间".format(name, minimum, maximum))
+    return value
+
+
+def _hhmm(data, name, current, label):
+    value = str(data.get(name, current) or "").strip() or current
+    parts = value.split(":")
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise CdtActionError("{}必须使用 HH:MM 格式".format(label))
+    hour, minute = int(parts[0]), int(parts[1])
+    if hour > 23 or minute > 59:
+        raise CdtActionError("{}超出有效范围".format(label))
+    return "{:02d}:{:02d}".format(hour, minute)
+
+
+def _save(guard, config):
+    try:
+        guard.validate_config(config)
+        guard.atomic_write_json(guard.CONFIG_FILE, config, mode=0o600)
+    except CdtActionError:
+        raise
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc))
+
+
+# ---------------------------------------------------------------------------
+# payload
+# ---------------------------------------------------------------------------
+
+
+def account_public(account, cdt):
+    billing = account.get("billing") if isinstance(account.get("billing"), dict) else {}
+    used = account.get("traffic_gb")
+    quota = float(account.get("quota_gb") or cdt["quota_gb"])
+    percent = None
+    if used is not None and quota > 0:
+        percent = round(float(used) / quota * 100.0, 2)
+    return {
+        "id": str(account.get("id") or ""),
+        "name": str(account.get("name") or ""),
+        "region": str(account.get("region") or ""),
+        "instance_id": str(account.get("instance_id") or ""),
+        "site": str(account.get("site") or "global"),
+        "quota_gb": quota,
+        "priority": int(account.get("priority") or 0),
+        "group_ids": [str(item) for item in account.get("group_ids") or []],
+        "ddns_enabled": bool(account.get("ddns_enabled", True)),
+        "billing_enabled": bool(account.get("billing_enabled", True)),
+        "daily_schedule_enabled": bool(account.get("daily_schedule_enabled", False)),
+        "daily_on_time": str(account.get("daily_on_time") or "08:00"),
+        "daily_off_time": str(account.get("daily_off_time") or "20:00"),
+        "protection_threshold_pct": account.get("protection_threshold_pct"),
+        "switch_diff_pct": account.get("switch_diff_pct"),
+        "switch_diff_mode": account.get("switch_diff_mode"),
+        "switch_diff_gb": account.get("switch_diff_gb"),
+        "exclusion_action": account.get("exclusion_action"),
+        "recovery_action": account.get("recovery_action"),
+        "stop_reason": str(account.get("stop_reason") or ""),
+        "access_key_configured": bool(str(account.get("access_key_id") or "").strip()),
+        "secret_key_configured": bool(str(account.get("access_key_secret") or "").strip()),
+        "traffic_gb": used,
+        "traffic_percent": percent,
+        "status": str(account.get("status") or "Unknown"),
+        "public_ip": str(account.get("public_ip") or ""),
+        "billing_cost": billing.get("cost"),
+        "billing_currency": billing.get("currency") or "",
+        "billing_balance": billing.get("balance"),
+        "billing_balance_currency": billing.get("balance_currency") or "",
+        "last_seen_at": account.get("last_seen_at"),
+    }
+
+
+def group_public(group, index):
+    return {
+        "index": index,
+        "name": str(group.get("name") or ""),
+        "switch_mode": str(group.get("switch_mode") or ""),
+        "interval_hours": group.get("interval_hours"),
+        "custom_interval_minutes": group.get("custom_interval_minutes"),
+        "interval_start_time": str(group.get("interval_start_time") or ""),
+        "fixed_switch_time": str(group.get("fixed_switch_time") or ""),
+        "switch_diff_mode": group.get("switch_diff_mode") or "",
+        "switch_diff_gb": group.get("switch_diff_gb"),
+        "switch_diff_pct": group.get("switch_diff_pct"),
+        "time_switch_mode": group.get("time_switch_mode") or "",
+        "dynamic_interval_minutes": group.get("dynamic_interval_minutes"),
+        "exclusion_action": group.get("exclusion_action") or "",
+        "recovery_action": group.get("recovery_action") or "",
+        "idle_action": group.get("idle_action") or "",
+        "paused": bool(group.get("paused", False)),
+    }
+
+
+def domain_public(domain, index):
+    return {
+        "index": index,
+        "name": str(domain.get("name") or ""),
+        "zone": str(domain.get("zone") or ""),
+        "priority": int(domain.get("priority") or 0),
+        "record_type": str(domain.get("record_type") or "A"),
+        "ttl": int(domain.get("ttl") or 1),
+        "proxied": bool(domain.get("proxied", False)),
+        "enabled": bool(domain.get("enabled", True)),
+        "group": str(domain.get("group") or ""),
+        "current_account_id": str(domain.get("current_account_id") or ""),
+        "current_ip": str(domain.get("current_ip") or ""),
+        "fallback_active": bool(domain.get("fallback_active", False)),
+        "last_synced_at": domain.get("last_synced_at"),
+    }
+
+
+def payload(guard):
+    config = guard.load_config()
+    cdt = cdt_engine.cdt_config(config)
+    state = guard.load_state()
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    accounts = cdt_panel.configured_accounts(config)
+    accounts_public = [account_public(account, cdt) for account in accounts]
+    known = {item["id"] for item in accounts_public}
+    return {
+        "enabled": bool(cdt.get("enabled")),
+        "settings": {
+            "switch_mode": cdt["switch_mode"],
+            "quota_gb": cdt["quota_gb"],
+            "protection_threshold_pct": cdt["protection_threshold_pct"],
+            "switch_diff_pct": cdt["switch_diff_pct"],
+            "switch_diff_mode": cdt["switch_diff_mode"],
+            "switch_diff_gb": cdt["switch_diff_gb"],
+            "exclusion_action": cdt["exclusion_action"],
+            "idle_action": cdt["idle_action"],
+            "check_interval_minutes": cdt["check_interval_minutes"],
+            "fixed_switch_time": cdt["fixed_switch_time"],
+            "time_switch_mode": cdt["time_switch_mode"],
+            "interval_hours": cdt["interval_hours"],
+            "custom_interval_minutes": cdt["custom_interval_minutes"],
+            "interval_start_time": cdt["interval_start_time"],
+            "dynamic_interval_minutes": cdt["dynamic_interval_minutes"],
+            "fallback_address": cdt["fallback_address"],
+            "threshold_recovery_action": cdt["threshold_recovery_action"],
+            "cloudflare_configured": bool(str(cdt.get("cloudflare_token") or "").strip()),
+            "cloudflare_zone": str(cdt.get("cloudflare_zone") or ""),
+            "cloudflare_email": str(cdt.get("cloudflare_email") or ""),
+            "daily_report_enabled": bool(cdt.get("daily_report_enabled", True)),
+            "daily_report_time": cdt.get("daily_report_time") or "00:00",
+            "notify_threshold_alarm": bool(cdt.get("notify_threshold_alarm", True)),
+            "notify_group_change": bool(cdt.get("notify_group_change", True)),
+            "notify_eip_replace": bool(cdt.get("notify_eip_replace", True)),
+        },
+        "accounts": accounts_public,
+        "groups": [group_public(group, index) for index, group in enumerate(config.get("groups") or [])],
+        "domains": [domain_public(domain, index) for index, domain in enumerate(config.get("domains") or [])],
+        "state": {
+            "last_planned_at": cdt_state.get("last_planned_at"),
+            "last_summary": cdt_state.get("last_summary"),
+            "evicted_ids": [item for item in (cdt_state.get("evicted_ids") or []) if item in known],
+            "daily_report_date": cdt_state.get("daily_report_date"),
+            "last_refresh_at": cdt_state.get("last_refresh_at"),
+            "refresh_errors": list(cdt_state.get("refresh_errors") or []),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# settings
+# ---------------------------------------------------------------------------
+
+
+def update_settings(guard, data):
+    with guard.config_lock():
+        config = guard.load_config()
+        cdt = cdt_engine.cdt_config(config)
+        if "enabled" in data:
+            cdt["enabled"] = _bool(data, "enabled", cdt["enabled"])
+        if "switch_mode" in data:
+            mode = str(data.get("switch_mode") or "").strip().lower()
+            if mode not in cdt_engine.SWITCH_MODES:
+                raise CdtActionError("切换模式必须是 time、load_balance、dynamic 或 both")
+            cdt["switch_mode"] = mode
+        for field, (minimum, maximum) in (
+            ("quota_gb", (1.0, 100000.0)),
+            ("protection_threshold_pct", (1.0, 100.0)),
+            ("switch_diff_pct", (0.0, 100.0)),
+            ("switch_diff_gb", (0.0, 100000.0)),
+        ):
+            if field in data:
+                cdt[field] = _number(data, field, cdt[field], minimum, maximum)
+        if "switch_diff_mode" in data:
+            mode = str(data.get("switch_diff_mode") or "").strip().lower()
+            if mode not in ("percent", "gb"):
+                raise CdtActionError("差值模式必须是 percent 或 gb")
+            cdt["switch_diff_mode"] = mode
+        for field in ("exclusion_action", "idle_action"):
+            if field in data:
+                value = str(data.get(field) or "").strip().lower()
+                if value not in cdt_engine.EXCLUSION_ACTIONS:
+                    raise CdtActionError("{} 必须是 none、stop 或 stop_charging".format(field))
+                cdt[field] = value
+        for field, (minimum, maximum) in (
+            ("check_interval_minutes", (1, 1440)),
+            ("interval_hours", (0, 24)),
+            ("custom_interval_minutes", (0, 1440)),
+            ("dynamic_interval_minutes", (30, 1440)),
+        ):
+            if field in data:
+                cdt[field] = _integer(data, field, cdt[field], minimum, maximum)
+        if "fixed_switch_time" in data:
+            value = str(data.get("fixed_switch_time") or "").strip()
+            if value:
+                _hhmm({"fixed_switch_time": value}, "fixed_switch_time", value, "固定切换时间")
+            cdt["fixed_switch_time"] = value
+        if "time_switch_mode" in data:
+            value = str(data.get("time_switch_mode") or "").strip().lower()
+            if value not in cdt_engine.TIME_SWITCH_MODES:
+                raise CdtActionError("按时间切换模式非法")
+            cdt["time_switch_mode"] = value
+        if "interval_start_time" in data:
+            value = str(data.get("interval_start_time") or "").strip() or "00:00:00"
+            if cdt_engine.parse_hhmmss(value) is None:
+                raise CdtActionError("间隔起点必须是 HH:MM 或 HH:MM:SS")
+            cdt["interval_start_time"] = value
+        if "fallback_address" in data:
+            value = str(data.get("fallback_address") or "").strip()
+            if not cdt_engine.is_plausible_fallback(value):
+                raise CdtActionError("备用地址必须是 IPv4 或域名")
+            cdt["fallback_address"] = value
+        if "threshold_recovery_action" in data:
+            value = str(data.get("threshold_recovery_action") or "").strip().lower()
+            if value not in cdt_engine.RECOVERY_ACTIONS:
+                raise CdtActionError("阈值恢复动作必须是 start 或 keep_stopped")
+            cdt["threshold_recovery_action"] = value
+        if "cloudflare_token" in data:
+            token = str(data.get("cloudflare_token") or "").strip()
+            if token:
+                cdt["cloudflare_token"] = token
+        if data.get("clear_cloudflare_token"):
+            cdt["cloudflare_token"] = ""
+        for field in ("cloudflare_zone", "cloudflare_email"):
+            if field in data:
+                cdt[field] = str(data.get(field) or "").strip()
+        if "daily_report_time" in data:
+            cdt["daily_report_time"] = _hhmm(
+                data, "daily_report_time", cdt["daily_report_time"], "日报时间"
+            )
+        for field in (
+            "daily_report_enabled",
+            "notify_threshold_alarm",
+            "notify_group_change",
+            "notify_eip_replace",
+        ):
+            if field in data:
+                cdt[field] = _bool(data, field, cdt[field])
+        config["cdt"] = cdt
+        _save(guard, config)
+    return payload(guard)
+
+
+# ---------------------------------------------------------------------------
+# accounts
+# ---------------------------------------------------------------------------
+
+
+def save_account(guard, data, index=None):
+    with guard.config_lock():
+        config = guard.load_config()
+        accounts = config.setdefault("accounts", [])
+        index = _resolve_index(index, accounts, "账号")
+        existing = accounts[index] if index is not None else None
+        candidate = dict(existing or {})
+        candidate["name"] = _require_text(data, "name", candidate.get("name", ""), "名称")
+        candidate["region"] = _require_text(data, "region", candidate.get("region", ""), "地域")
+        candidate["instance_id"] = _require_text(
+            data, "instance_id", candidate.get("instance_id", ""), "实例 ID"
+        )
+        candidate["access_key_id"] = _require_text(
+            data, "access_key_id", candidate.get("access_key_id", ""), "AccessKey ID"
+        )
+        candidate["access_key_secret"] = _keep_secret(
+            data, "access_key_secret", candidate.get("access_key_secret", "")
+        )
+        if not candidate["access_key_secret"]:
+            raise CdtActionError("AccessKey Secret 不能为空")
+        candidate["id"] = str(candidate.get("id") or candidate["instance_id"])
+        candidate["site"] = str(data.get("site", candidate.get("site", "global")) or "global")
+        for field, (minimum, maximum) in EXTRA_ACCOUNT_NUMBERS.items():
+            candidate[field] = _number(
+                data, field, candidate.get(field, minimum), minimum, maximum
+            )
+        for field, (minimum, maximum) in ACCOUNT_OVERRIDES.items():
+            raw = data.get(field, candidate.get(field))
+            if raw in ("", None):
+                candidate[field] = None
+            else:
+                candidate[field] = _number(data, field, raw, minimum, maximum)
+        for field, default in (
+            ("ddns_enabled", True),
+            ("billing_enabled", True),
+            ("daily_schedule_enabled", False),
+        ):
+            candidate[field] = _bool(data, field, bool(candidate.get(field, default)))
+        for field, default in (("daily_on_time", "08:00"), ("daily_off_time", "20:00")):
+            candidate[field] = _hhmm(data, field, candidate.get(field, default) or default, field)
+        raw = data.get("switch_diff_mode", candidate.get("switch_diff_mode"))
+        if raw in ("", None):
+            candidate["switch_diff_mode"] = None
+        else:
+            value = str(raw).strip().lower()
+            if value not in ("percent", "gb"):
+                raise CdtActionError("switch_diff_mode 必须是 percent 或 gb")
+            candidate["switch_diff_mode"] = value
+        for field, allowed in (
+            ("exclusion_action", cdt_engine.EXCLUSION_ACTIONS),
+            ("recovery_action", cdt_engine.RECOVERY_ACTIONS),
+        ):
+            raw = data.get(field, candidate.get(field))
+            if raw in ("", None):
+                candidate[field] = None
+            else:
+                value = str(raw).strip().lower()
+                if value not in allowed:
+                    raise CdtActionError("{} 取值非法".format(field))
+                candidate[field] = value
+        groups = data.get("group_ids", candidate.get("group_ids", []))
+        if groups is None:
+            groups = []
+        if not isinstance(groups, list):
+            raise CdtActionError("group_ids 必须是数组")
+        known = {str(item.get("name")) for item in config.get("groups") or []}
+        candidate["group_ids"] = [str(item) for item in groups if str(item) in known]
+        if index is None:
+            accounts.append(candidate)
+        else:
+            accounts[index] = candidate
+        _save(guard, config)
+    return {
+        "index": index if index is not None else len(accounts) - 1,
+        "account": account_public(candidate, cdt_engine.cdt_config(config)),
+    }
+
+
+def delete_account(guard, index):
+    with guard.config_lock():
+        config = guard.load_config()
+        accounts = config.get("accounts") or []
+        if index < 0 or index >= len(accounts):
+            raise CdtActionError("账号不存在", 404)
+        removed = accounts.pop(index)
+        for domain in config.get("domains") or []:
+            if str(domain.get("current_account_id") or "") == str(removed.get("id")):
+                domain["current_account_id"] = None
+                domain["fallback_active"] = True
+        _save(guard, config)
+    return {"deleted": removed.get("name")}
+
+
+def set_account_groups(guard, index, group_ids):
+    with guard.config_lock():
+        config = guard.load_config()
+        accounts = config.get("accounts") or []
+        if index < 0 or index >= len(accounts):
+            raise CdtActionError("账号不存在", 404)
+        if not isinstance(group_ids, list):
+            raise CdtActionError("group_ids 必须是数组")
+        known = {str(item.get("name")) for item in config.get("groups") or []}
+        accounts[index]["group_ids"] = [str(item) for item in group_ids if str(item) in known]
+        _save(guard, config)
+        return account_public(accounts[index], cdt_engine.cdt_config(config))
+
+
+# ---------------------------------------------------------------------------
+# groups
+# ---------------------------------------------------------------------------
+
+
+def save_group(guard, data, index=None):
+    with guard.config_lock():
+        config = guard.load_config()
+        groups = config.setdefault("groups", [])
+        index = _resolve_index(index, groups, "分组")
+        existing = groups[index] if index is not None else None
+        candidate = dict(existing or {})
+        name = _require_text(data, "name", candidate.get("name", ""), "分组名称")
+        for other_index, other in enumerate(groups):
+            if other_index == index:
+                continue
+            if str(other.get("name")) == name:
+                raise CdtActionError("分组名称已存在")
+        previous_name = str(candidate.get("name") or "")
+        candidate["name"] = name
+        mode = str(data.get("switch_mode", candidate.get("switch_mode", "")) or "").strip().lower()
+        if mode and mode not in ("time", "load_balance", "dynamic"):
+            raise CdtActionError("分组切换模式必须是 time、load_balance、dynamic 或留空")
+        candidate["switch_mode"] = mode
+        for field, (minimum, maximum) in GROUP_NUMBERS.items():
+            raw = data.get(field, candidate.get(field))
+            if raw in ("", None):
+                candidate[field] = None
+            else:
+                candidate[field] = _integer(data, field, raw, minimum, maximum)
+        for field in ("interval_start_time", "fixed_switch_time"):
+            raw = str(data.get(field, candidate.get(field, "")) or "").strip()
+            candidate[field] = (
+                _hhmm({"value": raw}, "value", raw, field) if raw else ""
+            )
+        raw_mode = str(
+            data.get("switch_diff_mode", candidate.get("switch_diff_mode", "")) or ""
+        ).strip().lower()
+        if raw_mode and raw_mode not in ("percent", "gb"):
+            raise CdtActionError("分组 switch_diff_mode 必须是 percent 或 gb")
+        candidate["switch_diff_mode"] = raw_mode
+        for field, allowed in (
+            ("exclusion_action", cdt_engine.EXCLUSION_ACTIONS),
+            ("recovery_action", cdt_engine.RECOVERY_ACTIONS),
+            ("idle_action", cdt_engine.EXCLUSION_ACTIONS),
+        ):
+            raw = str(data.get(field, candidate.get(field, "")) or "").strip().lower()
+            if raw and raw not in allowed:
+                raise CdtActionError("分组 {} 取值非法".format(field))
+            candidate[field] = raw
+        raw_tmode = str(
+            data.get("time_switch_mode", candidate.get("time_switch_mode", "")) or ""
+        ).strip().lower()
+        if raw_tmode and raw_tmode not in cdt_engine.TIME_SWITCH_MODES:
+            raise CdtActionError("分组 time_switch_mode 非法")
+        candidate["time_switch_mode"] = raw_tmode
+        candidate["paused"] = _bool(data, "paused", bool(candidate.get("paused", False)))
+        if index is None:
+            groups.append(candidate)
+        else:
+            groups[index] = candidate
+        if previous_name and previous_name != name:
+            for account in config.get("accounts") or []:
+                account["group_ids"] = [
+                    name if str(item) == previous_name else str(item)
+                    for item in account.get("group_ids") or []
+                ]
+            for domain in config.get("domains") or []:
+                if str(domain.get("group") or "") == previous_name:
+                    domain["group"] = name
+        _save(guard, config)
+        resolved = index if index is not None else len(groups) - 1
+    return {"index": resolved, "group": group_public(candidate, resolved)}
+
+
+def delete_group(guard, index):
+    with guard.config_lock():
+        config = guard.load_config()
+        groups = config.get("groups") or []
+        if index < 0 or index >= len(groups):
+            raise CdtActionError("分组不存在", 404)
+        removed = groups.pop(index)
+        name = str(removed.get("name") or "")
+        for account in config.get("accounts") or []:
+            account["group_ids"] = [
+                item for item in account.get("group_ids") or [] if str(item) != name
+            ]
+        for domain in config.get("domains") or []:
+            if str(domain.get("group") or "") == name:
+                domain["group"] = ""
+        _save(guard, config)
+    return {"deleted": name}
+
+
+def toggle_group(guard, index, paused):
+    with guard.config_lock():
+        config = guard.load_config()
+        groups = config.get("groups") or []
+        if index < 0 or index >= len(groups):
+            raise CdtActionError("分组不存在", 404)
+        groups[index]["paused"] = bool(paused)
+        _save(guard, config)
+        return group_public(groups[index], index)
+
+
+# ---------------------------------------------------------------------------
+# domains
+# ---------------------------------------------------------------------------
+
+
+def save_domain(guard, data, index=None):
+    with guard.config_lock():
+        config = guard.load_config()
+        domains = config.setdefault("domains", [])
+        index = _resolve_index(index, domains, "域名")
+        existing = domains[index] if index is not None else None
+        candidate = dict(existing or {})
+        name = _require_text(data, "name", candidate.get("name", ""), "域名").lower()
+        if any(char.isspace() for char in name):
+            raise CdtActionError("域名不能包含空白")
+        for other_index, other in enumerate(domains):
+            if other_index == index:
+                continue
+            if str(other.get("name") or "").lower() == name:
+                raise CdtActionError("域名已存在")
+        candidate["name"] = name
+        candidate["zone"] = str(data.get("zone", candidate.get("zone", "")) or "").strip()
+        candidate["priority"] = _integer(
+            data, "priority", candidate.get("priority", 0), 0, 10000
+        )
+        record_type = str(
+            data.get("record_type", candidate.get("record_type", "A")) or "A"
+        ).upper()
+        if record_type not in ("A", "AAAA", "CNAME"):
+            raise CdtActionError("记录类型只支持 A、AAAA、CNAME")
+        candidate["record_type"] = record_type
+        candidate["ttl"] = _integer(data, "ttl", candidate.get("ttl", 1), 1, 86400)
+        candidate["proxied"] = _bool(data, "proxied", bool(candidate.get("proxied", False)))
+        candidate["enabled"] = _bool(data, "enabled", bool(candidate.get("enabled", True)))
+        group = str(data.get("group", candidate.get("group", "")) or "").strip()
+        if group:
+            known = {str(item.get("name")) for item in config.get("groups") or []}
+            if group not in known:
+                raise CdtActionError("分组不存在: {}".format(group))
+        candidate["group"] = group
+        candidate.setdefault("current_account_id", None)
+        candidate.setdefault("current_ip", "")
+        candidate.setdefault("fallback_active", False)
+        if index is None:
+            domains.append(candidate)
+        else:
+            domains[index] = candidate
+        _save(guard, config)
+        resolved = index if index is not None else len(domains) - 1
+    return {"index": resolved, "domain": domain_public(candidate, resolved)}
+
+
+def delete_domain(guard, index):
+    with guard.config_lock():
+        config = guard.load_config()
+        domains = config.get("domains") or []
+        if index < 0 or index >= len(domains):
+            raise CdtActionError("域名不存在", 404)
+        removed = domains.pop(index)
+        _save(guard, config)
+    return {"deleted": removed.get("name")}
+
+
+def assign_domain(guard, index, account_id):
+    """Manually point a domain at one account (or release it)."""
+    with _exclusive(guard, "域名指定"):
+        with guard.config_lock():
+            config = guard.load_config()
+            domains = config.get("domains") or []
+            index = _resolve_index(index, domains, "域名")
+            entry = domains[index]
+            target = None
+            for account in config.get("accounts") or []:
+                if account_id and str(account.get("id")) == str(account_id):
+                    target = account
+                    break
+            entry["current_account_id"] = str(target.get("id")) if target else None
+            entry["fallback_active"] = False
+            if target and target.get("public_ip"):
+                entry["current_ip"] = str(target["public_ip"])
+            _save(guard, config)
+        if target is None:
+            return {"domain": entry.get("name"), "account": None}
+        try:
+            client = cdt_panel.ddns_client(config)
+            result = cdt_panel.sync_domain(
+                config, entry, str(target.get("public_ip") or ""), client=client
+            )
+        except cdt_panel.CdtPanelError as exc:
+            raise CdtActionError(str(exc), 409)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["domains"] = config.get("domains", current.get("domains", []))
+            _save(guard, current)
+        return {"domain": entry.get("name"), "account": target.get("name"), "ddns": result}
+
+
+def _exclusive(guard, label):
+    """Take the scheduler's cycle lock so manual operations cannot race a
+    running round and overwrite config.json with stale account/domain data."""
+    return _Exclusive(guard, label)
+
+
+class _Exclusive:
+    def __init__(self, guard, label):
+        self.guard = guard
+        self.label = label
+        self.context = None
+
+    def __enter__(self):
+        self.context = self.guard.cycle_lock()
+        locked = self.context.__enter__()
+        if not locked:
+            self.context.__exit__(None, None, None)
+            raise CdtActionError("{} 正在执行调度，请稍后重试".format(self.label), 409)
+        return self
+
+    def __exit__(self, *args):
+        return self.context.__exit__(*args)
+
+
+def sync_domains(guard):
+    """Force one Cloudflare sync round for every enabled domain."""
+    with _exclusive(guard, "DNS 同步"):
+        return _sync_domains_locked(guard)
+
+
+def _sync_domains_locked(guard):
+    config = guard.load_config()
+    accounts = cdt_panel.configured_accounts(config)
+    views = cdt_engine.build_domain_views(config)
+    if not views:
+        raise CdtActionError("没有配置域名", 409)
+    try:
+        client = cdt_panel.ddns_client(config)
+    except cdt_panel.CdtPanelError as exc:
+        raise CdtActionError(str(exc), 409)
+    by_account = {str(item.get("id")): item for item in accounts}
+    results = []
+    for view in views:
+        if not view.get("enabled"):
+            continue
+        entry = None
+        for candidate in config.get("domains") or []:
+            if str(candidate.get("name") or "").lower() == view["name"].lower():
+                entry = candidate
+                break
+        if entry is None:
+            continue
+        ip = str(entry.get("current_ip") or "")
+        account_id = str(entry.get("current_account_id") or "")
+        if account_id and account_id in by_account:
+            ip = str(by_account[account_id].get("public_ip") or ip)
+        if not ip:
+            results.append({"domain": view["name"], "status": "skipped", "detail": "无目标 IP"})
+            continue
+        result = cdt_panel.sync_domain(config, entry, ip, client=client)
+        result["domain"] = view["name"]
+        results.append(result)
+    with guard.config_lock():
+        current = guard.load_config()
+        current["domains"] = config.get("domains", current.get("domains", []))
+        _save(guard, current)
+    return {"results": results}
+
+
+# ---------------------------------------------------------------------------
+# runtime operations
+# ---------------------------------------------------------------------------
+
+
+def run_round(guard, dry_run=False):
+    """Manual scheduling round.
+
+    ``run_cdt_round`` already serialises through the cycle lock, so this must
+    not take it again: the lock is non-reentrant and a nested acquisition
+    always fails, which surfaced as a 500 on ``/api/cdt/run``.
+    """
+    try:
+        result = guard.run_cdt_round(dry_run=dry_run, force=True)
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
+    if result is None:
+        raise CdtActionError("CDT 调度未启用或未到检查间隔", 409)
+    return result
+
+
+def refresh_accounts(guard):
+    with _exclusive(guard, "账号刷新"):
+        config = guard.load_config()
+        state = guard.load_state()
+        cache = (state.get("cdt") or {}).get("billing")
+        if not isinstance(cache, dict):
+            cache = {}
+        report = cdt_panel.refresh_accounts(config, billing_cache=cache)
+        state.setdefault("cdt", {})["billing"] = cache
+        guard.save_state(state)
+        with guard.config_lock():
+            current = guard.load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            _save(guard, current)
+    return report
+
+
+def replace_eip(guard, account_id):
+    try:
+        return guard.replace_instance_eip(None, account_id)
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
+
+
+def probe_account(guard, index):
+    config = guard.load_config()
+    accounts = config.get("accounts") or []
+    if index < 0 or index >= len(accounts):
+        raise CdtActionError("账号不存在", 404)
+    account = accounts[index]
+    try:
+        client = cdt_panel.client_for(account)
+        instance_id = str(account.get("instance_id") or "")
+        status = client.describe_instances([instance_id]).get(instance_id, {})
+        traffic = client.cdt_traffic_gb()
+        eip = None
+        if instance_id.startswith("i-"):
+            eip = client.describe_eip_for_instance(instance_id)
+        try:
+            bill = client.billing(currency=aliyun_rpc.currency_for_site(account.get("site")))
+        except Exception as exc:
+            bill = {"error": aliyun_rpc.brief_error(exc)}
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
+    return {
+        "instance": status,
+        "traffic_gb": round(float(traffic), 4),
+        "eip": eip,
+        "billing": bill,
+    }
+
+
+def send_daily_report(guard):
+    config = guard.load_config()
+    chunks = cdt_panel.daily_report_chunks(config, state=guard.load_state())
+    if not chunks:
+        raise CdtActionError("没有可发送的日报内容", 409)
+    telegram = config.get("telegram", {})
+    try:
+        for chunk in chunks:
+            guard.send_telegram_message(telegram, chunk["text"])
+    except Exception as exc:
+        raise CdtActionError(guard.compact_error(exc), 502)
+    return {"chunks": len(chunks), "preview": chunks[0]["text"]}
+__AG_CDT_ACTIONS_EOF__
+    cat > "$APP_DIR/cdt_bot.py" <<'__AG_CDT_BOT_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Telegram views and commands for CDT flow scheduling.
+
+Kept apart from :mod:`telegram_control` so the bot's core state machine
+stays readable; the service calls these builders and handlers.
+"""
+
+import datetime as dt
+
+import cdt_actions
+import cdt_engine
+import cdt_panel
+
+
+def _fmt(value, digits=2, unit=""):
+    if value is None:
+        return "--"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "--"
+    text = "{:.{d}f}".format(number, d=digits)
+    return text + unit if unit else text
+
+
+def _mode_label(mode):
+    return cdt_engine.SWITCH_MODE_LABELS.get(str(mode or "").lower(), "跟随全局")
+
+
+def _status_label(status):
+    mapping = {
+        "Running": "🟢 运行中",
+        "Stopped": "🔴 已停机",
+        "Starting": "🟡 启动中",
+        "Stopping": "🟡 停止中",
+        "Pending": "🟡 创建中",
+    }
+    return mapping.get(str(status or ""), "⚪ 未知")
+
+
+def build_overview(guard, config=None):
+    """Panel-style overview: global mode, quota, pool size, per-group rows."""
+    config = config or guard.load_config()
+    cdt = cdt_engine.cdt_config(config)
+    data = cdt_actions.payload(guard)
+    accounts = data["accounts"]
+    groups = data["groups"]
+    domains = data["domains"]
+    accounts_cfg = cdt_panel.configured_accounts(config)
+    views = [cdt_panel.account_view(account, cdt) for account in accounts_cfg]
+    pool = [view for view in views if cdt_engine.is_allocatable(view, cdt, dt.datetime.now().astimezone())]
+    evicted = set(data["state"]["evicted_ids"])
+    mode = _mode_label(cdt["switch_mode"])
+
+    lines = [
+        "📈 CDT 流量调度",
+        "状态: {}".format("已启用" if cdt["enabled"] else "已关闭"),
+        "模式: {}".format(mode),
+        "额度: {:.0f} GB · 保护阈值 {:.0f}% · 差值 {} {}".format(
+            cdt["quota_gb"],
+            cdt["protection_threshold_pct"],
+            _fmt(cdt["switch_diff_gb" if cdt["switch_diff_mode"] == "gb" else "switch_diff_pct"], 0),
+            "GB" if cdt["switch_diff_mode"] == "gb" else "%",
+        ),
+        "账号 {} 个 · 可分配 {} 个 · 分组 {} 个 · 域名 {} 个".format(
+            len(accounts), len(pool), len(groups), len(domains)
+        ),
+        "排除动作: {} · 闲时动作: {}".format(
+            _action_label(cdt["exclusion_action"]), _action_label(cdt["idle_action"])
+        ),
+    ]
+    if data["state"]["last_planned_at"]:
+        lines.append("上次调度: {}".format(data["state"]["last_planned_at"]))
+    if data["state"]["last_summary"]:
+        lines.append("结果: {}".format(data["state"]["last_summary"]))
+    if evicted:
+        names = [item["name"] for item in accounts if item["id"] in evicted]
+        lines.append("已踢出: {}".format("、".join(names) or "-"))
+    if groups:
+        lines.append("")
+        lines.append("分组:")
+        for group in groups:
+            members = [a for a in accounts if group["name"] in a["group_ids"]]
+            doms = [d for d in domains if d["group"] == group["name"]]
+            lines.append(
+                "· {} {}｜{}｜实例 {} 域名 {}".format(
+                    group["name"],
+                    "（已暂停）" if group["paused"] else "",
+                    _mode_label(group["switch_mode"]) if group["switch_mode"] else _mode_label(cdt["switch_mode"]),
+                    len(members),
+                    len(doms),
+                )
+            )
+    else:
+        lines.append("")
+        lines.append("尚未创建分组，全部账号按全局模式调度。")
+    return "\n".join(lines)
+
+
+def _action_label(value):
+    return {"none": "无", "stop": "停机", "stop_charging": "节省停机"}.get(
+        str(value or "none"), str(value or "none")
+    )
+
+
+def build_domains(guard, config=None):
+    config = config or guard.load_config()
+    cdt = cdt_engine.cdt_config(config)
+    data = cdt_actions.payload(guard)
+    accounts = {item["id"]: item for item in data["accounts"]}
+    domains = data["domains"]
+    lines = ["🌐 域名与 DDNS", "Cloudflare: {}".format(
+        "已配置" if cdt["cloudflare_token"] else "未配置 Token"
+    )]
+    if cdt.get("cloudflare_zone"):
+        lines.append("默认 Zone: {}".format(cdt["cloudflare_zone"]))
+    lines.append("")
+    if not domains:
+        lines.append("尚未添加域名。")
+        return "\n".join(lines)
+    for domain in domains:
+        account = accounts.get(domain["current_account_id"]) or {}
+        state = []
+        if not domain["enabled"]:
+            state.append("已停用")
+        if domain["fallback_active"]:
+            state.append("备用地址")
+        if domain["proxied"]:
+            state.append("已代理")
+        lines.append(
+            "{} {}｜{}｜{}".format(
+                "①" if domain["index"] == 0 else "·",
+                domain["name"],
+                account.get("name") or "未分配",
+                domain["current_ip"] or "无 IP",
+            )
+        )
+        meta = "   {} · {} · TTL {} · 优先级 {}{}".format(
+            domain["record_type"],
+            domain["group"] or "未分组",
+            domain["ttl"],
+            domain["priority"],
+            (" · " + "、".join(state)) if state else "",
+        )
+        lines.append(meta)
+    return "\n".join(lines)
+
+
+def build_eip_choices(guard, config=None):
+    data = cdt_actions.payload(guard)
+    accounts = data["accounts"]
+    if not accounts:
+        return "尚未配置账号。", None
+    rows = []
+    lines = ["🔄 更换 EIP", "选择实例（ECS 专用，会分配新 IP 并释放旧 IP）："]
+    for account in accounts:
+        if not str(account["instance_id"]).startswith("i-"):
+            continue
+        rows.append(
+            [
+                {
+                    "text": "{} · {}".format(account["name"], account["public_ip"] or "无 EIP"),
+                    "callback_data": "ag:eip:do:{}".format(account["id"]),
+                }
+            ]
+        )
+        lines.append(
+            "· {}（{}）：{}".format(
+                account["name"], account["instance_id"], account["public_ip"] or "无 EIP"
+            )
+        )
+    if not rows:
+        return "没有可更换 EIP 的 ECS 实例（轻量服务器不支持）。", None
+    rows.append([{"text": "⬅️ 返回调度面板", "callback_data": "ag:cdt"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def build_account_detail(guard, account_id):
+    config = guard.load_config()
+    cdt = cdt_engine.cdt_config(config)
+    accounts = cdt_panel.configured_accounts(config)
+    for account in accounts:
+        if str(account.get("id")) != str(account_id):
+            continue
+        view = cdt_panel.account_view(account, cdt)
+        rate = cdt_engine.usage_rate(view)
+        billing = account.get("billing") if isinstance(account.get("billing"), dict) else {}
+        lines = [
+            "🖥 {}".format(view["name"]),
+            "实例: {}（{}）".format(view["instance_id"], view["region"]),
+            "状态: {}".format(_status_label(view["status"])),
+            "公网 IP: {}".format(view["public_ip"] or "无"),
+            "流量: {} / {:.0f} GB（{}）".format(
+                _fmt(view["used_gb"]), view["quota_gb"],
+                ("{:.2f}%".format(rate) if rate is not None else "--"),
+            ),
+        ]
+        if billing:
+            lines.append(
+                "账单: {} {}".format(
+                    _fmt(billing.get("cost")),
+                    billing.get("currency") or "",
+                )
+            )
+            if billing.get("balance") is not None:
+                lines.append("余额: {}".format(_fmt(billing.get("balance"))))
+        if view["stop_reason"]:
+            lines.append("停机原因: {}".format(view["stop_reason"]))
+        return "\n".join(lines)
+    return "实例不存在。"
+
+
+def handle_command(service, config, telegram, chat_id, command, argument, message_id=None):
+    """Return True when the command was a CDT command and got handled."""
+    guard = service.guard
+    if command in ("/cdt", "/traffic"):
+        service._display(
+            telegram,
+            chat_id,
+            build_overview(guard, config),
+            cdt_menu_markup(),
+            message_id=message_id,
+        )
+        return True
+    if command in ("/domains", "/ddns"):
+        service._display(
+            telegram,
+            chat_id,
+            build_domains(guard, config),
+            cdt_menu_markup(),
+            message_id=message_id,
+        )
+        return True
+    if command == "/groups":
+        cdt = cdt_engine.cdt_config(config)
+        groups = config.get("groups") or []
+        lines = ["🗂 分组（激活模式：{}）".format(_mode_label(cdt["switch_mode"]))]
+        if not groups:
+            lines.append("尚未创建分组。")
+        for index, group in enumerate(groups, 1):
+            lines.append(
+                "{}. {} {}｜{}｜间隔 {} 分钟".format(
+                    index,
+                    group.get("name"),
+                    "（已暂停）" if group.get("paused") else "",
+                    _mode_label(group.get("switch_mode")) if group.get("switch_mode") else "跟随全局",
+                    cdt_engine.effective_interval_minutes(
+                        cdt_engine.group_config(group, cdt)
+                    ),
+                )
+            )
+        service._display(telegram, chat_id, "\n".join(lines), cdt_menu_markup(), message_id=message_id)
+        return True
+    if command == "/eip":
+        text, markup = build_eip_choices(guard, config)
+        service._send(telegram, chat_id, text, markup)
+        return True
+    if command in ("/trafficrun", "/cdtrun"):
+        result = cdt_actions.run_round(guard, dry_run=(argument or "").strip() == "dry")
+        service._send(
+            telegram,
+            chat_id,
+            "调度完成：{}".format(result.get("summary") or "无动作"),
+            cdt_menu_markup(),
+        )
+        return True
+    return False
+
+
+def cdt_menu_markup():
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 立即调度", "callback_data": "ag:cdt:run"},
+                {"text": "📊 刷新数据", "callback_data": "ag:cdt:refresh"},
+            ],
+            [
+                {"text": "🌐 同步 DNS", "callback_data": "ag:cdt:dns"},
+                {"text": "📝 发日报", "callback_data": "ag:cdt:report"},
+            ],
+            [
+                {"text": "🔄 更换 EIP", "callback_data": "ag:eip"},
+                {"text": "⬅️ 主菜单", "callback_data": "ag:menu"},
+            ],
+        ]
+    }
+
+
+def handle_callback(service, config, telegram, chat_id, data, callback_id, message_id):
+    """Return True when the callback was a CDT callback and got handled."""
+    guard = service.guard
+    if data == "ag:cdt":
+        service._answer_callback(telegram, callback_id)
+        service._display(
+            telegram, chat_id, build_overview(guard, config), cdt_menu_markup(), message_id=message_id
+        )
+        return True
+    if data == "ag:domains":
+        service._answer_callback(telegram, callback_id)
+        service._display(
+            telegram, chat_id, build_domains(guard, config), cdt_menu_markup(), message_id=message_id
+        )
+        return True
+    if data == "ag:cdt:run":
+        service._answer_callback(telegram, callback_id, "开始调度")
+        try:
+            result = cdt_actions.run_round(guard, dry_run=False)
+            text = "调度完成\n{}\n动作 {} 条，失败 {} 条".format(
+                result.get("summary") or "-",
+                len((result.get("execution") or {}).get("executed") or []),
+                len((result.get("execution") or {}).get("failed") or []),
+            )
+        except Exception as exc:
+            text = "调度失败：{}".format(exc)
+        service._send(telegram, chat_id, text, cdt_menu_markup())
+        return True
+    if data == "ag:cdt:refresh":
+        service._answer_callback(telegram, callback_id, "刷新中")
+        try:
+            report = cdt_actions.refresh_accounts(guard)
+            text = "刷新完成：账号 {} 个，错误 {} 条，账单错误 {} 条".format(
+                report.get("updated", 0),
+                len(report.get("errors") or []),
+                len(report.get("billing_errors") or []),
+            )
+            errors = (report.get("errors") or [])[:3]
+            if errors:
+                text += "\n" + "\n".join("· " + item for item in errors)
+        except Exception as exc:
+            text = "刷新失败：{}".format(exc)
+        service._send(telegram, chat_id, text, cdt_menu_markup())
+        return True
+    if data == "ag:cdt:dns":
+        service._answer_callback(telegram, callback_id, "同步中")
+        try:
+            result = cdt_actions.sync_domains(guard)
+            results = result.get("results") or []
+            lines = ["DNS 同步：{} 条".format(len(results))]
+            for item in results[:10]:
+                lines.append(
+                    "· {} {} {}".format(
+                        item.get("domain"), item.get("status"), item.get("detail") or ""
+                    ).strip()
+                )
+            text = "\n".join(lines)
+        except Exception as exc:
+            text = "同步失败：{}".format(exc)
+        service._send(telegram, chat_id, text, cdt_menu_markup())
+        return True
+    if data == "ag:cdt:report":
+        service._answer_callback(telegram, callback_id, "发送中")
+        try:
+            result = cdt_actions.send_daily_report(guard)
+            text = "日报已发送（{} 条消息）".format(result.get("chunks", 1))
+        except Exception as exc:
+            text = "日报发送失败：{}".format(exc)
+        service._send(telegram, chat_id, text, cdt_menu_markup())
+        return True
+    if data == "ag:eip":
+        service._answer_callback(telegram, callback_id)
+        text, markup = build_eip_choices(guard, config)
+        if markup is None:
+            service._send(telegram, chat_id, text, cdt_menu_markup())
+        else:
+            service._display(telegram, chat_id, text, markup, message_id=message_id)
+        return True
+    if data.startswith("ag:eip:do:"):
+        account_id = data.rsplit(":", 1)[-1]
+        service._answer_callback(telegram, callback_id, "开始更换")
+        try:
+            result = cdt_actions.replace_eip(guard, account_id)
+            text = "EIP 已更换：{} → {}{}".format(
+                result.get("old_ip"),
+                result.get("new_ip"),
+                ("\n" + result["warning"]) if result.get("warning") else "",
+            )
+        except Exception as exc:
+            text = "更换 EIP 失败：{}".format(exc)
+        service._send(telegram, chat_id, text, cdt_menu_markup())
+        return True
+    return False
+__AG_CDT_BOT_EOF__
+    cat > "$APP_DIR/aliyun_rpc.py" <<'__AG_ALIYUN_RPC_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Minimal Aliyun RPC client (Signature Version 1.0, HMAC-SHA1).
+
+The scheduling panel needs VPC/EIP and BSS calls that the installed
+aliyun-python-sdk-* packages do not wrap conveniently. This module signs
+and sends the same requests with urllib only, so the panel also works in
+containers where the SDK is absent.
+"""
+
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import json
+import random
+import socket
+import string
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+CDT_DOMAIN = "cdt.aliyuncs.com"
+CDT_REGION = "cn-hongkong"
+CDT_VERSION = "2021-08-13"
+ECS_DOMAIN = "ecs.aliyuncs.com"
+ECS_VERSION = "2014-05-26"
+VPC_VERSION = "2016-04-28"
+BSS_DOMAIN = "business.aliyuncs.com"
+BSS_DOMAIN_INTL = "business.ap-southeast-1.aliyuncs.com"
+BSS_VERSION = "2017-12-14"
+
+CONNECT_TIMEOUT_SECONDS = 5
+READ_TIMEOUT_SECONDS = 15
+DEFAULT_RETRIES = 3
+EIP_BANDWIDTH_TRIES = (5000, 2000, 1000, 200)
+EIP_UNASSOCIATE_TIMEOUT_SECONDS = 60
+EIP_UNASSOCIATE_POLL_SECONDS = 2
+
+
+class AliyunRpcError(RuntimeError):
+    """One Aliyun API call failed."""
+
+
+def percent_encode(value):
+    """RFC 3986 encoding used by Aliyun RPC signing (space -> %20)."""
+    return urllib.parse.quote(str(value), safe="-_.~")
+
+
+def signature_nonce():
+    return "".join(random.choice(string.ascii_letters + string.digits) for _ in range(32))
+
+
+def sign_params(ak, sk, action, version, params, now=None, nonce=None):
+    signed = {str(k): str(v) for k, v in (params or {}).items()}
+    signed["Format"] = "JSON"
+    signed["Version"] = version
+    signed["AccessKeyId"] = ak
+    signed["SignatureMethod"] = "HMAC-SHA1"
+    signed["SignatureVersion"] = "1.0"
+    signed["SignatureNonce"] = nonce or signature_nonce()
+    timestamp = now or dt.datetime.now(dt.timezone.utc)
+    signed["Timestamp"] = timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+    signed["Action"] = action
+    canonical = "&".join(
+        "{}={}".format(percent_encode(key), percent_encode(signed[key]))
+        for key in sorted(signed)
+    )
+    string_to_sign = "GET&{}&{}".format(percent_encode("/"), percent_encode(canonical))
+    digest = hmac.new(
+        (sk + "&").encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1
+    ).digest()
+    signed["Signature"] = base64.b64encode(digest).decode("ascii")
+    return signed
+
+
+def build_url(domain, signed):
+    query = "&".join(
+        "{}={}".format(percent_encode(key), percent_encode(signed[key]))
+        for key in sorted(signed)
+    )
+    return "https://{}?{}".format(domain, query)
+
+
+def brief_error(exc, limit=300):
+    text = str(exc or "").strip()
+    if "RequestID" in text:
+        text = text.split("RequestID", 1)[0].strip()
+    if len(text) > limit:
+        text = text[:limit]
+    return text or exc.__class__.__name__
+
+
+def is_retryable(exc):
+    if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
+        return True
+    text = str(exc).lower()
+    for marker in (
+        "connection aborted",
+        "connection reset",
+        "connection refused",
+        "timed out",
+        "temporarily unavailable",
+        "remote end closed",
+        "ssl",
+    ):
+        if marker in text:
+            return True
+    return False
+
+
+class RpcClient:
+    """Signed RPC client bound to one credential pair."""
+
+    def __init__(self, ak, sk, region="cn-hongkong", opener=None, sleep=None):
+        self.ak = str(ak or "").strip()
+        self.sk = str(sk or "").strip()
+        self.region = str(region or "").strip() or "cn-hongkong"
+        self.opener = opener or urllib.request.urlopen
+        self.sleep = sleep or time.sleep
+
+    def call(self, domain, version, action, params=None, region=None, retries=DEFAULT_RETRIES):
+        payload = dict(params or {})
+        region = self.region if region is None else region
+        if region and "RegionId" not in payload:
+            payload["RegionId"] = region
+        last_error = None
+        for attempt in range(1, max(1, retries) + 1):
+            signed = sign_params(self.ak, self.sk, action, version, payload)
+            url = build_url(domain, signed)
+            try:
+                request = urllib.request.Request(
+                    url, headers={"User-Agent": "aliyun-guard-cdt/1.0"}
+                )
+                with self.opener(request, timeout=READ_TIMEOUT_SECONDS) as response:
+                    body = response.read()
+                data = json.loads(body.decode("utf-8"))
+                if isinstance(data, dict) and data.get("Success") is False:
+                    raise AliyunRpcError(
+                        str(data.get("Message") or data.get("Code") or "接口返回 Success=false")
+                    )
+                return data
+            except urllib.error.HTTPError as exc:
+                raw = b""
+                try:
+                    raw = exc.read()
+                except Exception:
+                    raw = b""
+                message = raw.decode("utf-8", "replace").strip()
+                try:
+                    parsed = json.loads(message)
+                    message = "{}: {}".format(
+                        parsed.get("Code", ""), parsed.get("Message", "")
+                    ).strip(": ")
+                except ValueError:
+                    pass
+                raise AliyunRpcError(
+                    "阿里云接口错误（HTTP {}）：{}".format(
+                        exc.code, brief_error(message) or exc.reason
+                    )
+                )
+            except AliyunRpcError:
+                raise
+            except Exception as exc:
+                last_error = exc
+                if attempt >= retries or not is_retryable(exc):
+                    raise AliyunRpcError("阿里云网络请求失败：{}".format(brief_error(exc)))
+                self.sleep(min(2 ** attempt, 8))
+        raise AliyunRpcError("阿里云网络请求失败：{}".format(brief_error(last_error)))
+
+    # ---- ECS ----
+
+    def describe_instances(self, instance_ids, region=None):
+        region = region or self.region
+        data = self.call(
+            "ecs.{}.aliyuncs.com".format(region),
+            ECS_VERSION,
+            "DescribeInstances",
+            {
+                "RegionId": region,
+                "InstanceIds": json.dumps(list(instance_ids)),
+                "PageSize": min(100, max(1, len(list(instance_ids)))),
+            },
+            region=region,
+        )
+        items = ((data or {}).get("Instances") or {}).get("Instance") or []
+        out = {}
+        for item in items:
+            eip = (item.get("EipAddress") or {}).get("IpAddress") or ""
+            public = eip
+            if not public:
+                ips = (item.get("PublicIpAddress") or {}).get("IpAddress") or []
+                if ips:
+                    public = ips[0]
+            out[str(item.get("InstanceId", ""))] = {
+                "status": str(item.get("Status", "") or ""),
+                "public_ip": str(public or ""),
+                "instance_type": str(item.get("InstanceType", "") or ""),
+                "zone_id": str(item.get("ZoneId", "") or ""),
+            }
+        return out
+
+    def start_instance(self, instance_id, region=None):
+        region = region or self.region
+        return self.call(
+            "ecs.{}.aliyuncs.com".format(region),
+            ECS_VERSION,
+            "StartInstance",
+            {"RegionId": region, "InstanceId": instance_id},
+            region=region,
+        )
+
+    def stop_instance(self, instance_id, stop_charging=False, region=None):
+        region = region or self.region
+        return self.call(
+            "ecs.{}.aliyuncs.com".format(region),
+            ECS_VERSION,
+            "StopInstance",
+            {
+                "RegionId": region,
+                "InstanceId": instance_id,
+                "StoppedMode": "StopCharging" if stop_charging else "KeepCharging",
+                "Force": "true",
+            },
+            region=region,
+        )
+
+    # ---- CDT ----
+
+    def cdt_traffic_gb(self):
+        data = self.call(CDT_DOMAIN, CDT_VERSION, "ListCdtInternetTraffic", {}, region="")
+        total = 0.0
+        for item in (data or {}).get("TrafficDetails") or []:
+            try:
+                total += float(item.get("Traffic") or 0)
+            except (TypeError, ValueError):
+                continue
+        return total / (1024.0 ** 3)
+
+    # ---- EIP (VPC) ----
+
+    def _vpc(self, action, params, region=None):
+        region = region or self.region
+        return self.call(
+            "vpc.{}.aliyuncs.com".format(region),
+            VPC_VERSION,
+            action,
+            params,
+            region=region,
+        )
+
+    def describe_eip_for_instance(self, instance_id, region=None):
+        region = region or self.region
+        data = self._vpc(
+            "DescribeEipAddresses",
+            {
+                "RegionId": region,
+                "InstanceId": instance_id,
+                "InstanceType": "EcsInstance",
+                "PageSize": "100",
+            },
+            region=region,
+        )
+        for item in ((data or {}).get("EipAddresses") or {}).get("EipAddress") or []:
+            if str(item.get("InstanceId", "")) != str(instance_id):
+                continue
+            bandwidth = item.get("Bandwidth")
+            try:
+                bandwidth = int(bandwidth) if bandwidth is not None else None
+            except (TypeError, ValueError):
+                bandwidth = None
+            package = str(item.get("BandwidthPackageId", "") or "") or None
+            return {
+                "allocation_id": str(item.get("AllocationId", "") or ""),
+                "ip": str(item.get("IpAddress", "") or ""),
+                "bandwidth": bandwidth,
+                "bandwidth_package_id": package,
+                "instance_id": str(item.get("InstanceId", "") or ""),
+                "status": str(item.get("Status", "") or ""),
+            }
+        return None
+
+    def _bandwidth_ladder(self, label, build_params):
+        last_error = None
+        for bandwidth in EIP_BANDWIDTH_TRIES:
+            try:
+                return self._vpc("AllocateEipAddress", build_params(bandwidth))
+            except AliyunRpcError as exc:
+                last_error = exc
+                if "SaleValidate" not in str(exc):
+                    raise AliyunRpcError("{}失败：{}".format(label, brief_error(exc)))
+        raise AliyunRpcError("{}失败：{}".format(label, brief_error(last_error)))
+
+    def allocate_eip(self):
+        def build(bandwidth):
+            return {
+                "RegionId": self.region,
+                "InstanceChargeType": "PostPaid",
+                "InternetChargeType": "PayByTraffic",
+                "Bandwidth": str(bandwidth),
+            }
+
+        data = self._bandwidth_ladder("申请 EIP", build)
+        allocation_id = str((data or {}).get("AllocationId", "") or "")
+        ip = str((data or {}).get("EipAddress", "") or "")
+        if not allocation_id or not ip:
+            raise AliyunRpcError("申请 EIP 失败：阿里云未返回 EIP 信息")
+        return {"allocation_id": allocation_id, "ip": ip}
+
+    def unassociate_eip(self, allocation_id, instance_id):
+        self._vpc(
+            "UnassociateEipAddress",
+            {
+                "RegionId": self.region,
+                "AllocationId": allocation_id,
+                "InstanceId": instance_id,
+                "InstanceType": "EcsInstance",
+            },
+        )
+
+    def associate_eip(self, allocation_id, instance_id):
+        self._vpc(
+            "AssociateEipAddress",
+            {
+                "RegionId": self.region,
+                "AllocationId": allocation_id,
+                "InstanceId": instance_id,
+                "InstanceType": "EcsInstance",
+            },
+        )
+
+    def wait_eip_unassociated(self, instance_id, timeout=EIP_UNASSOCIATE_TIMEOUT_SECONDS):
+        deadline = time.time() + max(1, timeout)
+        while True:
+            try:
+                if self.describe_eip_for_instance(instance_id) is None:
+                    return
+            except AliyunRpcError:
+                pass
+            if time.time() >= deadline:
+                raise AliyunRpcError(
+                    "解绑旧 EIP 后 {} 秒实例仍显示已绑定，超时".format(timeout)
+                )
+            self.sleep(EIP_UNASSOCIATE_POLL_SECONDS)
+
+    def set_eip_bandwidth(self, allocation_id, bandwidth):
+        last_error = None
+        for candidate in EIP_BANDWIDTH_TRIES:
+            try:
+                self._vpc(
+                    "ModifyEipAddressAttribute",
+                    {
+                        "RegionId": self.region,
+                        "AllocationId": allocation_id,
+                        "Bandwidth": str(candidate),
+                    },
+                )
+                return
+            except AliyunRpcError as exc:
+                last_error = exc
+                if "SaleValidate" not in str(exc):
+                    raise AliyunRpcError("设置 EIP 带宽失败：{}".format(brief_error(exc)))
+        raise AliyunRpcError("设置 EIP 带宽失败：{}".format(brief_error(last_error)))
+
+    def remove_eip_from_package(self, package_id, allocation_id):
+        self._vpc(
+            "RemoveCommonBandwidthPackageIp",
+            {
+                "RegionId": self.region,
+                "BandwidthPackageId": package_id,
+                "IpInstanceId": allocation_id,
+            },
+        )
+
+    def add_eip_to_package(self, package_id, allocation_id):
+        self._vpc(
+            "AddCommonBandwidthPackageIp",
+            {
+                "RegionId": self.region,
+                "BandwidthPackageId": package_id,
+                "IpInstanceId": allocation_id,
+                "IpType": "EIP",
+            },
+        )
+
+    def release_eip(self, allocation_id):
+        self._vpc(
+            "ReleaseEipAddress",
+            {"RegionId": self.region, "AllocationId": allocation_id},
+        )
+
+    # ---- BSS billing ----
+
+    def billing(self, currency="USD", cycle=None):
+        cycle = cycle or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m")
+        domains = [BSS_DOMAIN_INTL, BSS_DOMAIN]
+        if str(currency).upper() == "CNY":
+            domains = [BSS_DOMAIN, BSS_DOMAIN_INTL]
+        cost = None
+        last_error = None
+        for action in ("DescribeInstanceBill", "QueryBillOverview"):
+            for domain in domains:
+                try:
+                    data = self.call(
+                        domain, BSS_VERSION, action, {"BillingCycle": cycle}, region=""
+                    )
+                except AliyunRpcError as exc:
+                    last_error = exc
+                    continue
+                container = (data or {}).get("Data")
+                if not isinstance(container, dict):
+                    last_error = AliyunRpcError("BSS 返回缺少 Data 字段")
+                    continue
+                items = container.get("Items")
+                if isinstance(items, dict):
+                    items = items.get("Item") or []
+                total = 0.0
+                for item in items or []:
+                    try:
+                        total += float(item.get("PretaxAmount") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                cost = total
+                if container.get("BillingCycle"):
+                    cycle = str(container["BillingCycle"])
+                break
+            if cost is not None:
+                break
+        if cost is None:
+            detail = brief_error(last_error) if last_error is not None else "无可用账单接口"
+            raise AliyunRpcError("BSS 账单查询失败：{}".format(detail))
+        result = {
+            "cost": round(cost, 6),
+            "currency": str(currency).upper(),
+            "cycle": cycle,
+            "balance": None,
+            "balance_currency": str(currency).upper(),
+        }
+        for domain in domains:
+            try:
+                data = self.call(domain, BSS_VERSION, "QueryAccountBalance", {}, region="")
+            except AliyunRpcError:
+                continue
+            payload = (data or {}).get("Data") or {}
+            available = payload.get("AvailableAmount")
+            if available is None:
+                continue
+            try:
+                result["balance"] = round(float(available), 2)
+            except (TypeError, ValueError):
+                continue
+            if payload.get("Currency"):
+                result["balance_currency"] = str(payload["Currency"])
+            break
+        return result
+
+
+def currency_for_site(site):
+    return "CNY" if str(site or "").strip().lower() in ("cn", "china") else "USD"
+
+
+def is_swas_instance_id(instance_id):
+    """Lightweight servers use UUID-shaped ids; ECS ids always start with i-."""
+    value = str(instance_id or "").strip()
+    return bool(value) and not value.startswith("i-")
+__AG_ALIYUN_RPC_EOF__
+    cat > "$APP_DIR/ddns.py" <<'__AG_DDNS_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Cloudflare DDNS client used by the flow-scheduling groups."""
+
+import ipaddress
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+CF_API = "https://api.cloudflare.com/client/v4"
+CF_TIMEOUT_SECONDS = 12
+CF_RETRIES = 2
+
+STATUS_SYNCED = "synced"
+STATUS_UNCHANGED = "unchanged"
+STATUS_INVALID_IP = "invalid_ip"
+STATUS_NO_RECORD = "no_record"
+STATUS_FAILED = "failed"
+STATUS_CONFLICT = "conflict"
+
+
+class CloudflareError(RuntimeError):
+    pass
+
+
+def is_valid_ip(value):
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def is_valid_target(value, record_type="A"):
+    """A/AAAA need a literal address; CNAME takes a hostname.
+
+    ``fallback_address`` is allowed to be a hostname, so a group whose record
+    type is A would otherwise fail forever with ``invalid_ip`` whenever it
+    fell back.
+    """
+    record_type = str(record_type or "A").upper()
+    if record_type == "CNAME":
+        text = str(value or "").strip().rstrip(".")
+        return bool(text) and bool(
+            re.match(r"^[A-Za-z0-9]([A-Za-z0-9\-.]*[A-Za-z0-9])?$", text)
+        )
+    return is_valid_ip(value)
+
+
+def derive_zone(domain):
+    """example.com -> example.com; a.b.example.com -> example.com."""
+    value = str(domain or "").strip()
+    parts = value.split(".", 1)
+    if len(parts) < 2:
+        return value
+    if "." not in parts[1]:
+        return value
+    return parts[1]
+
+
+class CloudflareClient:
+    def __init__(self, token, opener=None, sleep=None, base_url=None):
+        self.token = str(token or "").strip()
+        self.opener = opener or urllib.request.urlopen
+        self.sleep = sleep or time.sleep
+        self.base_url = (base_url or CF_API).rstrip("/")
+
+    def _request(self, method, path, params=None, payload=None):
+        if not self.token:
+            raise CloudflareError("Cloudflare API Token 未配置")
+        url = self.base_url + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = None
+        headers = {
+            "Authorization": "Bearer " + self.token,
+            "Content-Type": "application/json",
+        }
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+        last_error = None
+        for attempt in range(1, CF_RETRIES + 1):
+            request = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with self.opener(request, timeout=CF_TIMEOUT_SECONDS) as response:
+                    body = response.read()
+                break
+            except urllib.error.HTTPError as exc:
+                raw = b""
+                try:
+                    raw = exc.read()
+                except Exception:
+                    raw = b""
+                raise CloudflareError(
+                    "Cloudflare HTTP {}: {}".format(
+                        exc.code, raw.decode("utf-8", "replace")[:300]
+                    )
+                )
+            except Exception as exc:
+                last_error = exc
+                if attempt >= CF_RETRIES:
+                    raise CloudflareError("Cloudflare 请求失败：{}".format(exc))
+                self.sleep(1)
+        else:  # pragma: no cover - loop always breaks or raises
+            raise CloudflareError("Cloudflare 请求失败：{}".format(last_error))
+        try:
+            envelope = json.loads(body.decode("utf-8"))
+        except ValueError:
+            raise CloudflareError("Cloudflare 返回解析失败")
+        if not envelope.get("success"):
+            raise CloudflareError(
+                "Cloudflare API 错误：{}".format(envelope.get("errors"))
+            )
+        return envelope.get("result")
+
+    def find_zone_id(self, zone):
+        zones = self._request("GET", "/zones", {"name": zone, "per_page": "5"}) or []
+        for item in zones:
+            if item.get("name") == zone:
+                return item.get("id")
+        raise CloudflareError("Zone 未找到: {}".format(zone))
+
+    def find_record(self, zone_id, name, record_type="A"):
+        records = (
+            self._request(
+                "GET",
+                "/zones/{}/dns_records".format(zone_id),
+                {"name": name, "type": record_type, "per_page": "10"},
+            )
+            or []
+        )
+        if len(records) > 1:
+            raise CloudflareError("同名存在多条记录，请先手动整理：{} {}".format(record_type, name))
+        return records[0] if records else None
+
+    def get_record(self, zone_id, record_id):
+        try:
+            record = self._request("GET", "/zones/{}/dns_records/{}".format(zone_id, record_id))
+        except CloudflareError:
+            return None
+        if not isinstance(record, dict) or not record.get("id"):
+            return None
+        return record
+
+    def sync(self, domain, new_ip, zone="", record_type="A", ttl=1, proxied=False, cached=None):
+        record_type = str(record_type or "A").upper()
+        if not is_valid_target(new_ip, record_type):
+            return {
+                "status": STATUS_INVALID_IP,
+                "ip": new_ip,
+                "detail": "{} 记录不接受该值 {}".format(record_type, new_ip),
+            }
+        ttl = int(ttl or 1) or 1
+        try:
+            return self._sync_once(domain, new_ip, zone, record_type, ttl, proxied, cached)
+        except CloudflareError as exc:
+            status = STATUS_CONFLICT if "多条记录" in str(exc) else STATUS_FAILED
+            return {"status": status, "ip": new_ip, "detail": str(exc)[:300]}
+
+    def _sync_once(self, domain, new_ip, zone, record_type, ttl, proxied, cached):
+        zone_id = ""
+        record = None
+        cached = cached if isinstance(cached, dict) else {}
+        if cached.get("zone_id") and cached.get("record_id"):
+            zone_id = str(cached["zone_id"])
+            got = self.get_record(zone_id, str(cached["record_id"]))
+            if got and str(got.get("name", "")).lower() == str(domain).lower():
+                record = got
+        if record is None:
+            zone_name = (
+                str(zone or "").strip()
+                or str(cached.get("zone") or "").strip()
+                or derive_zone(domain)
+            )
+            zone_id = self.find_zone_id(zone_name)
+            record = self.find_record(zone_id, domain, record_type)
+        if record is None:
+            return {
+                "status": STATUS_NO_RECORD,
+                "ip": new_ip,
+                "zone_id": zone_id,
+                "detail": "Cloudflare 上没有该记录，请先创建",
+            }
+        record_id = str(record.get("id"))
+        current = str(record.get("content", "") or "")
+        if current == new_ip:
+            return {
+                "status": STATUS_UNCHANGED,
+                "changed": False,
+                "ip": new_ip,
+                "previous": current,
+                "zone_id": zone_id,
+                "record_id": record_id,
+            }
+        self._request(
+            "PUT",
+            "/zones/{}/dns_records/{}".format(zone_id, record_id),
+            None,
+            {
+                "type": record_type,
+                "name": domain,
+                "content": new_ip,
+                "ttl": ttl,
+                "proxied": bool(proxied),
+            },
+        )
+        after = self.get_record(zone_id, record_id) or self.find_record(zone_id, domain, record_type)
+        if after and str(after.get("content", "") or "") == new_ip:
+            return {
+                "status": STATUS_SYNCED,
+                "changed": True,
+                "ip": new_ip,
+                "previous": current,
+                "zone_id": zone_id,
+                "record_id": record_id,
+            }
+        return {
+            "status": STATUS_FAILED,
+            "ip": new_ip,
+            "previous": current,
+            "zone_id": zone_id,
+            "record_id": record_id,
+            "detail": "PUT 已发但回读不一致",
+        }
+__AG_DDNS_EOF__
+    cat > "$APP_DIR/notify_templates.py" <<'__AG_NOTIFY_TEMPLATES_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Notification templates ported from Alicloud_ECS_CDTPanel.
+
+Two families:
+
+* daily report  — one message per 5 accounts, 4000-char cap, parts are
+  numbered 「（第 x/y 部分）」; each account block carries name / status /
+  masked IP / traffic / bill / balance / verdict.
+* event push    — one short line per event (threshold alarm, group change,
+  EIP swap, exclusion, fallback, keepalive), same Chinese wording as the
+  panel's notifier.
+
+All builders return plain text plus an HTML variant for Telegram
+parse_mode=HTML. Escaping is done here, callers never pre-escape.
+"""
+
+import html as html_lib
+
+
+DAILY_MAX_ACCOUNTS_PER_MESSAGE = 5
+DAILY_MAX_CHARS = 4000
+DAILY_SEPARATOR = "──────"
+MASKED_IP_SUFFIX = ".*.*"
+
+DOT_EMOJI = {
+    "green": "🟢",
+    "yellow": "🟡",
+    "gray": "⚪",
+    "red": "🔴",
+    "green_pulse": "🟢",
+    "red_pulse": "🔴",
+}
+
+STATUS_LABELS = {
+    "Running": ("🟢", "在线"),
+    "Starting": ("🟢", "启动中"),
+    "Pending": ("🟢", "启动中"),
+    "Stopping": ("🔴", "停止中"),
+    "Stopped": ("🔴", "已停机"),
+}
+
+
+def daily_title(site_name):
+    name = str(site_name or "").strip() or "AliCloud"
+    return "[{}每日报告]".format(name)
+
+
+def escape(value):
+    return html_lib.escape(str(value if value is not None else ""))
+
+
+def format_money(amount, currency):
+    if amount is None:
+        return "—"
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        return "—"
+    code = str(currency or "").strip().upper()
+    if code == "CNY":
+        return "¥{:.2f}".format(value)
+    if code in ("USD", ""):
+        return "${:.2f}".format(value)
+    return "{:.2f} {}".format(value, currency)
+
+
+def mask_ip(value):
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    parts = text.split(".")
+    if len(parts) == 4:
+        return parts[0] + "." + parts[1] + MASKED_IP_SUFFIX
+    return text
+
+
+def status_text(dot, label, status):
+    dot = str(dot or "").strip()
+    label = str(label or "").strip()
+    if dot:
+        emoji = DOT_EMOJI.get(dot, "⚪")
+        return emoji, label or str(status or "未知")
+    status = str(status or "").strip()
+    if status in STATUS_LABELS:
+        return STATUS_LABELS[status]
+    return "🔴", "离线"
+
+
+def account_warnings(account):
+    """Collect the 「评价」 reasons for one account, in panel order."""
+    reasons = []
+    status = str(account.get("status") or "").strip()
+    if account.get("evicted"):
+        rate = account.get("usage_rate")
+        if rate is not None:
+            reasons.append("超阈值已跳出（使用率 {:.2f}% ≥ 阈值）".format(float(rate)))
+        else:
+            reasons.append("超阈值已跳出")
+    if status == "Stopped":
+        reasons.append("已停机")
+    elif status and status not in ("Running", "Starting", "Pending"):
+        reasons.append("离线")
+    elif not status:
+        reasons.append("状态未知")
+    if account.get("traffic_used_gb") is None:
+        reasons.append("流量未知")
+    bill = account.get("billing_cost")
+    if bill is not None:
+        try:
+            if float(bill) < 0:
+                reasons.append("费用异常")
+        except (TypeError, ValueError):
+            pass
+    return reasons
+
+
+def account_block(account):
+    """Render one report block. Returns ``{"html": [...], "text": [...]}``."""
+    name = str(account.get("name") or "").strip() or "未命名"
+    emoji, label = status_text(
+        account.get("status_dot"), account.get("status_label"), account.get("status")
+    )
+    ip = mask_ip(account.get("public_ip"))
+
+    used = account.get("traffic_used_gb")
+    if used is None:
+        traffic_html = "📊 流量：<b>—（未知）</b>"
+        traffic_text = "📊 流量：—（未知）"
+    else:
+        percent = ""
+        rate = account.get("usage_rate")
+        if rate is not None:
+            percent = " ({:.2f}%)".format(float(rate))
+        traffic_html = "📊 流量：<b>{:.2f}</b> G{}".format(float(used), percent)
+        traffic_text = "📊 流量：{:.2f} G{}".format(float(used), percent)
+
+    currency = str(account.get("billing_currency") or "USD").strip() or "USD"
+    balance_currency = (
+        str(account.get("billing_balance_currency") or "").strip() or currency
+    )
+    cost = format_money(account.get("billing_cost"), currency)
+    balance = format_money(account.get("billing_balance"), balance_currency)
+
+    reasons = account_warnings(account)
+    verdict = "✅" if not reasons else "⚠️ " + "、".join(reasons)
+
+    html_lines = [
+        "👤 名称：<b>{}</b>".format(escape(name)),
+        "💻 状态：<b>{}（{}）</b>".format(label, emoji),
+        "🌐 IP：<b>{}</b>".format(escape(ip)),
+        traffic_html,
+        "💰 账单：<b>{}</b>".format(escape(cost)),
+        "💰 余额：<b>{}</b>".format(escape(balance)),
+        "💬 评价：<b>{}</b>".format(escape(verdict)),
+    ]
+    text_lines = [
+        "👤 名称：{}".format(name),
+        "💻 状态：{}（{}）".format(label, emoji),
+        "🌐 IP：{}".format(ip),
+        traffic_text,
+        "💰 账单：{}".format(cost),
+        "💰 余额：{}".format(balance),
+        "💬 评价：{}".format(verdict),
+    ]
+    return {"html": html_lines, "text": text_lines}
+
+
+def _chunk_length(blocks, date_text, title):
+    header = "<b>{}</b>\n日期：{}".format(title, date_text)
+    bodies = ["\n".join(block["html"]) for block in blocks]
+    body = "\n\n" + ("\n\n" + DAILY_SEPARATOR + "\n\n").join(bodies)
+    return len(header + body)
+
+
+def build_daily_report(accounts, date_text, site_name=""):
+    """Return a list of chunks: {html, text, email_html, accounts}."""
+    title = daily_title(site_name)
+    blocks = [account_block(account) for account in accounts]
+
+    groups = []
+    current = []
+    for block in blocks:
+        if len(current) >= DAILY_MAX_ACCOUNTS_PER_MESSAGE:
+            groups.append(current)
+            current = []
+        current.append(block)
+    if current:
+        groups.append(current)
+
+    sized = []
+    for group in groups:
+        remaining = list(group)
+        while remaining:
+            take = list(remaining)
+            while take and _chunk_length(take, date_text, title) > DAILY_MAX_CHARS:
+                take.pop()
+            if not take:
+                take = remaining[:1]
+            sized.append(take)
+            remaining = remaining[len(take):]
+
+    total = len(sized)
+    chunks = []
+    for index, group in enumerate(sized):
+        part = "（第 {}/{} 部分）".format(index + 1, total) if total > 1 else ""
+        html_bodies = ["\n".join(block["html"]) for block in group]
+        text_bodies = ["\n".join(block["text"]) for block in group]
+        email_parts = "".join(
+            '<div style="font-size:14px;line-height:1.6;margin:12px 0">'
+            + "<br>".join(block["html"])
+            + "</div><hr>"
+            for block in group
+        )
+        chunks.append(
+            {
+                "html": "<b>{}</b>\n日期：{}{}\n\n{}".format(
+                    title, date_text, part, ("\n\n" + DAILY_SEPARATOR + "\n\n").join(html_bodies)
+                ),
+                "text": "{}\n日期：{}{}\n\n{}".format(
+                    title, date_text, part, ("\n\n" + DAILY_SEPARATOR + "\n\n").join(text_bodies)
+                ),
+                "email_html": (
+                    '<div style="font-size:16px;font-weight:700">{}</div>'
+                    '<div style="font-size:12px;color:#666">日期：{}{}</div>{}'
+                ).format(escape(title), escape(date_text), escape(part), email_parts),
+                "accounts": len(group),
+            }
+        )
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# event templates
+# ---------------------------------------------------------------------------
+
+
+def event_message(event, title, body):
+    """Event push body: 「标题\n正文」 exactly like the panel's notifier."""
+    head = str(title or "").strip()
+    text = str(body or "").strip()
+    if not head:
+        return text
+    if not text:
+        return head
+    return "{}\n{}".format(head, text)
+
+
+def threshold_alarm_text(account_name, rate, threshold, used_gb, quota_gb):
+    return (
+        "{} 使用率 {:.2f}% 已达到 80%，阈值 {:.0f}%（已用 {:.2f} / {:.0f} G），请注意流量余量"
+    ).format(account_name, rate, threshold, used_gb, quota_gb)
+
+
+def eip_replace_text(account_name, old_ip, new_ip, dns_domains=None, package_note="", warning=""):
+    dns_note = ""
+    if dns_domains:
+        dns_note = "；DNS 已切：{}".format(", ".join(dns_domains))
+    warn_note = "；{}".format(warning) if warning else ""
+    return "{} EIP 已更换：{} → {}{}{}{}".format(
+        account_name, old_ip, new_ip, dns_note, package_note, warn_note
+    )
+
+
+def eip_rollback_text(account_name, error, note):
+    return "{} 更换 EIP 失败：{}；{}".format(account_name, error, note)
+
+
+def dns_change_text(domain_name, target_name, reason_label):
+    return "{} → {}（{}）".format(domain_name, target_name, reason_label)
+
+
+def exclusion_text(account_name, verb, rate=None, used_gb=None, threshold=None):
+    usage = ""
+    if rate is not None and used_gb is not None and threshold is not None:
+        usage = "（用量 {:.2f}% / {:.2f} G，阈值 {:.0f}%）".format(
+            float(rate), float(used_gb), float(threshold)
+        )
+    return "{} 已执行{}{}".format(account_name, verb, usage)
+
+
+def fallback_text(domain_name, fallback_address):
+    return "{}：无可分配实例，已指向备用地址 {}".format(domain_name, fallback_address)
+
+
+def fallback_restore_text(domain_name, target_name):
+    return "{}：已有可分配实例，恢复指向 {}".format(domain_name, target_name)
+
+
+def group_paused_text(group_name, domain_name):
+    return "分组 {} 已暂停，{} 指向 0.0.0.0".format(group_name, domain_name)
+
+
+def keepalive_text(account_name):
+    return "{} 已停机，保活拉起".format(account_name)
+
+
+def prestart_text(target_name, gap, threshold, mode="percent"):
+    if mode == "gb":
+        return "{} 流量差值进入预启动区（差 {:.1f} GB，阈值 {:.0f} GB），提前开机".format(
+            target_name, gap, threshold
+        )
+    return "{} 流量差值进入预启动区（差 {:.2f}%，阈值 {:.0f}%），提前开机".format(
+        target_name, gap, threshold
+    )
+
+
+def idle_stop_text(current_name, target_name, verb):
+    return "{} 已被 {} 接替，闲时动作：{}".format(current_name, target_name, verb)
+__AG_NOTIFY_TEMPLATES_EOF__
+    cat > "$APP_DIR/cdt_menu.py" <<'__AG_CDT_MENU_EOF__'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Interactive terminal menu for CDT flow scheduling.
+
+Reached from ``aliyun-guard`` menu item 22. Mirrors the web page: global
+rules, accounts, groups, domains, immediate reconcile and the daily report.
+"""
+
+import cdt_actions
+import cdt_engine
+
+
+def _say(text=""):
+    print(text)
+
+
+def _pause():
+    try:
+        input("按回车继续")
+    except (EOFError, KeyboardInterrupt):
+        _say()
+
+
+def _choose(options, prompt_text="请选择", allow_empty=True):
+    """options: list of (label, value). Returns the chosen value or None."""
+    for index, (label, _value) in enumerate(options, 1):
+        _say(" {:>2}) {}".format(index, label))
+    raw = input("{}: ".format(prompt_text)).strip()
+    if not raw and allow_empty:
+        return None
+    try:
+        index = int(raw)
+    except ValueError:
+        _say("序号无效")
+        return None
+    if index < 1 or index > len(options):
+        _say("序号超出范围")
+        return None
+    return options[index - 1][1]
+
+
+def _show_rules(guard):
+    data = cdt_actions.payload(guard)
+    settings = data["settings"]
+    _say("启用: {}".format("是" if data["enabled"] else "否"))
+    _say("全局模式: {}".format(settings["switch_mode"]))
+    _say(
+        "额度 {:.0f} GB · 保护阈值 {:.0f}% · 差值 {} {}".format(
+            settings["quota_gb"],
+            settings["protection_threshold_pct"],
+            settings["switch_diff_pct"]
+            if settings["switch_diff_mode"] == "percent"
+            else settings["switch_diff_gb"],
+            "%" if settings["switch_diff_mode"] == "percent" else "GB",
+        )
+    )
+    _say(
+        "超阈值动作 {} · 闲时动作 {} · 恢复动作 {}".format(
+            settings["exclusion_action"],
+            settings["idle_action"],
+            settings["threshold_recovery_action"],
+        )
+    )
+    _say(
+        "间隔 {} 小时 / 自定义 {} 分钟 / 动态 {} 分钟".format(
+            settings["interval_hours"],
+            settings["custom_interval_minutes"],
+            settings["dynamic_interval_minutes"],
+        )
+    )
+    _say("固定切换: {}".format(settings["fixed_switch_time"] or "未设置"))
+    _say("备用地址: {}".format(settings["fallback_address"]))
+    _say("Cloudflare: {}".format("已配置" if settings["cloudflare_configured"] else "未配置"))
+    _say("日报: {} {}".format(
+        "启用" if settings["daily_report_enabled"] else "关闭",
+        settings["daily_report_time"],
+    ))
+    _say("账号 {} · 分组 {} · 域名 {}".format(
+        len(data["accounts"]), len(data["groups"]), len(data["domains"])
+    ))
+
+
+def _edit_rules(guard):
+    data = cdt_actions.payload(guard)
+    settings = data["settings"]
+    payload = {"enabled": not data["enabled"]}
+    _say("当前模式: {}".format(settings["switch_mode"]))
+    _say(" 1) both（定时+负载均衡） 2) time 3) load_balance 4) dynamic  回车跳过")
+    raw = input("切换模式: ").strip()
+    if raw in ("1", "2", "3", "4"):
+        payload["switch_mode"] = {
+            "1": "both",
+            "2": "time",
+            "3": "load_balance",
+            "4": "dynamic",
+        }[raw]
+    for field, label in (
+        ("quota_gb", "默认额度 GB"),
+        ("protection_threshold_pct", "保护阈值 %"),
+        ("switch_diff_pct", "差值阈值 %"),
+        ("switch_diff_gb", "差值阈值 GB"),
+        ("check_interval_minutes", "检查间隔分钟"),
+    ):
+        raw = input("{} [{}]: ".format(label, settings[field])).strip()
+        if raw:
+            payload[field] = raw
+    for field, label in (
+        ("exclusion_action", "超阈值动作 none/stop/stop_charging"),
+        ("idle_action", "闲时动作 none/stop/stop_charging"),
+    ):
+        raw = input("{} [{}]: ".format(label, settings[field])).strip()
+        if raw:
+            payload[field] = raw
+    raw = input("备用地址 [{}]: ".format(settings["fallback_address"])).strip()
+    if raw:
+        payload["fallback_address"] = raw
+    raw = input("Cloudflare Token（留空不改）: ").strip()
+    if raw:
+        payload["cloudflare_token"] = raw
+    cdt_actions.update_settings(guard, payload)
+    _say("已保存。")
+
+
+def _list_accounts(guard):
+    data = cdt_actions.payload(guard)
+    if not data["accounts"]:
+        _say("尚未配置账号。")
+        return
+    for index, account in enumerate(data["accounts"], 1):
+        _say(
+            "{:>2}. {} · {} · {} · 流量 {:.2f}/{:.0f} GB · {} · IP {}".format(
+                index,
+                account["name"],
+                account["region"],
+                account["instance_id"],
+                float(account["traffic_gb"] or 0),
+                account["quota_gb"],
+                account["status"],
+                account["public_ip"] or "无",
+            )
+        )
+
+
+def _add_account(guard):
+    data = cdt_actions.payload(guard)
+    body = {
+        "name": input("名称: ").strip(),
+        "region": input("Region [cn-hongkong]: ").strip() or "cn-hongkong",
+        "instance_id": input("实例 ID: ").strip(),
+        "access_key_id": input("AccessKey ID: ").strip(),
+        "access_key_secret": input("AccessKey Secret: ").strip(),
+        "site": input("账单站点 global/cn [global]: ").strip() or "global",
+        "quota_gb": input("月度额度 GB [200]: ").strip() or 200,
+        "priority": input("优先级 [0]: ").strip() or 0,
+        "daily_on_time": input("每日开机 [08:00]: ").strip() or "08:00",
+        "daily_off_time": input("每日关机 [20:00]: ").strip() or "20:00",
+        "ddns_enabled": (input("参与 DDNS 分配池 y/n [y]: ").strip().lower() or "y") == "y",
+        "billing_enabled": (input("查询 BSS 账单 y/n [y]: ").strip().lower() or "y") == "y",
+        "group_ids": [],
+    }
+    if data["groups"]:
+        _say("可用分组: {}".format("、".join(group["name"] for group in data["groups"])))
+        raw = input("加入分组（逗号分隔，可留空）: ").strip()
+        known = {group["name"] for group in data["groups"]}
+        body["group_ids"] = [
+            item.strip() for item in raw.split(",") if item.strip() in known
+        ]
+    result = cdt_actions.save_account(guard, body)
+    _say("已添加 {}。".format(result["account"]["name"]))
+
+
+def _edit_account(guard):
+    data = cdt_actions.payload(guard)
+    if not data["accounts"]:
+        _say("尚未配置账号。")
+        return
+    options = [(item["name"], index) for index, item in enumerate(data["accounts"])]
+    index = _choose(options, "选择账号")
+    if index is None:
+        return
+    account = data["accounts"][index]
+    body = {
+        "name": input("名称 [{}]: ".format(account["name"])).strip() or account["name"],
+        "quota_gb": input("额度 GB [{}]: ".format(account["quota_gb"])).strip()
+        or account["quota_gb"],
+        "priority": account["priority"],
+        "daily_on_time": account["daily_on_time"],
+        "daily_off_time": account["daily_off_time"],
+        "ddns_enabled": (input("参与 DDNS y/n [{}]: ".format(
+            "y" if account["ddns_enabled"] else "n"
+        )).strip().lower() or ("y" if account["ddns_enabled"] else "n")) == "y",
+        "billing_enabled": account["billing_enabled"],
+        "daily_schedule_enabled": account["daily_schedule_enabled"],
+        "group_ids": account["group_ids"],
+    }
+    result = cdt_actions.save_account(guard, body, index)
+    _say("已保存 {}。".format(result["account"]["name"]))
+
+
+def _list_groups(guard):
+    data = cdt_actions.payload(guard)
+    if not data["groups"]:
+        _say("尚未创建分组。")
+        return
+    for index, group in enumerate(data["groups"], 1):
+        _say(
+            "{:>2}. {} · {} · {} · 间隔 {} 分钟{}".format(
+                index,
+                group["name"],
+                group["switch_mode"] or "跟随全局",
+                "已暂停" if group["paused"] else "启用",
+                cdt_engine.effective_interval_minutes(
+                    cdt_engine.group_config(group, cdt_engine.cdt_config({"cdt": data["settings"]}))
+                ),
+                " · 固定 {}".format(group["fixed_switch_time"])
+                if group["fixed_switch_time"]
+                else "",
+            )
+        )
+
+
+def _add_group(guard):
+    body = {
+        "name": input("分组名称: ").strip(),
+        "switch_mode": input("模式 time/load_balance/dynamic（留空跟随）: ").strip(),
+        "interval_hours": input("间隔小时（可空）: ").strip() or None,
+        "custom_interval_minutes": input("自定义间隔分钟（可空）: ").strip() or None,
+        "dynamic_interval_minutes": input("动态间隔分钟（可空）: ").strip() or None,
+        "fixed_switch_time": input("每天固定切换 HH:MM（可空）: ").strip(),
+        "paused": (input("暂停该分组 y/n [n]: ").strip().lower() or "n") == "y",
+    }
+    result = cdt_actions.save_group(guard, body)
+    _say("已创建分组 {}。".format(result["group"]["name"]))
+
+
+def _list_domains(guard):
+    data = cdt_actions.payload(guard)
+    if not data["domains"]:
+        _say("尚未添加域名。")
+        return
+    accounts = {item["id"]: item["name"] for item in data["accounts"]}
+    for index, domain in enumerate(data["domains"], 1):
+        _say(
+            "{:>2}. {} → {} · IP {} · 分组 {}{}".format(
+                index,
+                domain["name"],
+                accounts.get(domain["current_account_id"], "未分配"),
+                domain["current_ip"] or "无",
+                domain["group"] or "未分组",
+                " · 备用地址" if domain["fallback_active"] else "",
+            )
+        )
+
+
+def _add_domain(guard):
+    data = cdt_actions.payload(guard)
+    body = {
+        "name": input("域名: ").strip(),
+        "zone": input("Zone（可空自动推导）: ").strip(),
+        "record_type": input("记录类型 A/AAAA/CNAME [A]: ").strip().upper() or "A",
+        "ttl": input("TTL（1=自动）[1]: ").strip() or 1,
+        "priority": input("优先级 [0]: ").strip() or 0,
+        "proxied": (input("Cloudflare 代理 y/n [n]: ").strip().lower() or "n") == "y",
+        "enabled": True,
+        "group": "",
+    }
+    if data["groups"]:
+        _say("可用分组: {}".format("、".join(group["name"] for group in data["groups"])))
+        raw = input("所属分组（可空）: ").strip()
+        known = {group["name"] for group in data["groups"]}
+        if raw in known:
+            body["group"] = raw
+    result = cdt_actions.save_domain(guard, body)
+    _say("已添加域名 {}。".format(result["domain"]["name"]))
+
+
+def cdt_menu(guard_module):
+    guard = guard_module
+    while True:
+        _say("")
+        _say("=" * 62)
+        _say("CDT 流量调度")
+        _say("=" * 62)
+        _say(" 1) 查看调度规则与概况")
+        _say(" 2) 修改调度规则 / Cloudflare")
+        _say(" 3) 查看账号")
+        _say(" 4) 添加账号")
+        _say(" 5) 编辑账号（名称/额度/阈值）")
+        _say(" 6) 删除账号")
+        _say(" 7) 查看分组")
+        _say(" 8) 新建分组")
+        _say(" 9) 查看域名")
+        _say("10) 添加域名")
+        _say("11) 删除域名")
+        _say("12) 立即调度一轮")
+        _say("13) 演练调度（不执行）")
+        _say("14) 刷新账号数据")
+        _say("15) 同步 Cloudflare DNS")
+        _say("16) 更换实例 EIP")
+        _say("17) 发送每日报告")
+        _say("18) 返回主菜单")
+        raw = input("请输入序号: ").strip()
+        if raw == "18" or raw == "":
+            return
+        try:
+            if raw == "1":
+                _show_rules(guard)
+            elif raw == "2":
+                _edit_rules(guard)
+            elif raw == "3":
+                _list_accounts(guard)
+            elif raw == "4":
+                _add_account(guard)
+            elif raw == "5":
+                _edit_account(guard)
+            elif raw == "6":
+                _list_accounts(guard)
+                index = _choose(
+                    [("删除账号 {}".format(item["name"]), item_index)
+                     for item_index, item in enumerate(cdt_actions.payload(guard)["accounts"])],
+                    "选择要删除的账号",
+                )
+                if index is not None:
+                    if (input("确认删除 y/n [n]: ").strip().lower() or "n") == "y":
+                        cdt_actions.delete_account(guard, index)
+                        _say("已删除。")
+            elif raw == "7":
+                _list_groups(guard)
+            elif raw == "8":
+                _add_group(guard)
+            elif raw == "9":
+                _list_domains(guard)
+            elif raw == "10":
+                _add_domain(guard)
+            elif raw == "11":
+                _list_domains(guard)
+                options = [
+                    (item["name"], item_index)
+                    for item_index, item in enumerate(cdt_actions.payload(guard)["domains"])
+                ]
+                index = _choose(options, "选择要删除的域名")
+                if index is not None:
+                    cdt_actions.delete_domain(guard, index)
+                    _say("已删除。")
+            elif raw == "12":
+                # run_cdt_round takes the cycle lock itself; wrapping it would
+                # deadlock the non-reentrant lock.
+                result = guard.run_cdt_round(force=True)
+                _say(result["summary"] if result else "CDT 调度未启用或正在运行。")
+            elif raw == "13":
+                result = guard.run_cdt_round(dry_run=True, force=True)
+                if not result:
+                    _say("CDT 调度未启用或正在运行。")
+                else:
+                    for action in (result.get("plan") or {}).get("actions") or []:
+                        _say("· {} {}".format(action["kind"], action["detail"]))
+            elif raw == "14":
+                report = cdt_actions.refresh_accounts(guard)
+                _say(
+                    "刷新完成：{} 个账号，错误 {} 条".format(
+                        report["updated"], len(report["errors"])
+                    )
+                )
+                for item in report["errors"][:5]:
+                    _say("· " + item)
+            elif raw == "15":
+                result = cdt_actions.sync_domains(guard)
+                for item in result["results"]:
+                    _say("· {} {} {}".format(
+                        item.get("domain"), item.get("status"), item.get("detail") or ""
+                    ).strip())
+            elif raw == "16":
+                data = cdt_actions.payload(guard)
+                options = [
+                    (
+                        "{} · {}".format(item["name"], item["public_ip"] or "无 EIP"),
+                        item["id"],
+                    )
+                    for item in data["accounts"]
+                    if str(item["instance_id"]).startswith("i-")
+                ]
+                if not options:
+                    _say("没有可更换 EIP 的 ECS 实例。")
+                else:
+                    account_id = _choose(options, "选择实例")
+                    if account_id:
+                        if (input("确认更换 EIP y/n [n]: ").strip().lower() or "n") == "y":
+                            result = guard.replace_instance_eip(None, account_id)
+                            _say("{} → {}".format(result["old_ip"], result["new_ip"]))
+                            if result.get("warning"):
+                                _say("告警: " + result["warning"])
+            elif raw == "17":
+                result = cdt_actions.send_daily_report(guard)
+                _say("已发送 {} 条消息。".format(result["chunks"]))
+            else:
+                _say("序号无效。")
+        except Exception as exc:  # keep the menu alive on API errors
+            _say("操作失败: {}".format(exc))
+        _pause()
+__AG_CDT_MENU_EOF__
     cat > "$APP_DIR/web_actions.py" <<'__AG_WEB_ACTIONS_PY_EOF__'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -5748,6 +10672,7 @@ import time
 import urllib.parse
 
 import web_actions
+import cdt_actions
 
 try:
     import fcntl
@@ -5755,7 +10680,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.6.25"
+APP_VERSION = "1.7.0"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 PID_FILE = APP_DIR / "web-panel.pid"
@@ -6077,6 +11002,25 @@ def management_payload(guard):
     web["browser_url"] = browser_access_url(web, web["local_ip"])
     web["http_warning"] = web["host"] == "0.0.0.0"
     return payload
+
+
+def _json_safe(value):
+    """Convert datetimes (and anything else json cannot encode) to text.
+
+    The CDT scheduling reply carries plan anchors as datetimes; without this
+    the whole response would fail to serialise and surface as a 500.
+    """
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dt.datetime):
+        return value.isoformat(timespec="seconds")
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
 
 
 def _read_recent_log_path(path, limit):
@@ -6681,7 +11625,9 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _json(self, value, status=200, extra=None):
-        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            _json_safe(value), ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
         self._base_headers("application/json; charset=utf-8", len(body), status, extra)
         self.wfile.write(body)
 
@@ -6807,7 +11753,35 @@ class PanelHandler(BaseHTTPRequestHandler):
                 with self.server.job_lock:
                     self._json(dict(self.server.job))
                 return
+            if parts == ["api", "cdt"]:
+                self._json({"ok": True, "cdt": cdt_actions.payload(self.server.guard)})
+                return
+            if parts == ["api", "cdt", "report", "preview"]:
+                config = self.server.guard.load_config()
+                try:
+                    chunks = self.server.guard.cdt_panel.daily_report_chunks(
+                        config, state=self.server.guard.load_state()
+                    )
+                except Exception as exc:
+                    raise cdt_actions.CdtActionError(
+                        self.server.guard.compact_error(exc), 502
+                    )
+                self._json(
+                    {
+                        "ok": True,
+                        "chunks": [
+                            {"text": chunk["text"], "html": chunk["html"], "accounts": chunk["accounts"]}
+                            for chunk in chunks
+                        ],
+                    }
+                )
+                return
             raise WebPanelError("接口不存在", 404)
+        except cdt_actions.CdtActionError as exc:
+            payload = {"ok": False, "error": str(exc)}
+            if exc.details is not None:
+                payload["details"] = exc.details
+            self._json(payload, exc.status)
         except web_actions.ManagementError as exc:
             payload = {"ok": False, "error": str(exc)}
             if exc.details is not None:
@@ -7047,7 +12021,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                     )
                     self._json({"ok": True, "result": result})
                     return
+            cdt_response = self._handle_cdt_post(parts)
+            if cdt_response:
+                return
             raise WebPanelError("接口不存在", 404)
+        except cdt_actions.CdtActionError as exc:
+            payload = {"ok": False, "error": str(exc)}
+            if exc.details is not None:
+                payload["details"] = exc.details
+            self._json(payload, exc.status)
         except web_actions.ManagementError as exc:
             payload = {"ok": False, "error": str(exc)}
             if exc.details is not None:
@@ -7064,6 +12046,104 @@ class PanelHandler(BaseHTTPRequestHandler):
         finally:
             if mutation_acquired:
                 self.server.mutation_lock.release()
+
+    def _handle_cdt_post(self, parts):
+        """CDT scheduling endpoints. Returns True when the route matched."""
+        guard = self.server.guard
+        if not parts or parts[:2] != ["api", "cdt"]:
+            return False
+        rest = parts[2:]
+        if rest == ["settings"]:
+            self._json({"ok": True, "cdt": cdt_actions.update_settings(guard, self._read_json())})
+            return True
+        if rest == ["run"]:
+            data = self._read_json()
+            result = cdt_actions.run_round(guard, dry_run=bool(data.get("dry_run", False)))
+            self._json({"ok": True, "result": result})
+            return True
+        if rest == ["refresh"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.refresh_accounts(guard)})
+            return True
+        if rest == ["dns", "sync"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.sync_domains(guard)})
+            return True
+        if rest == ["report", "send"]:
+            self._read_json()
+            self._json({"ok": True, "result": cdt_actions.send_daily_report(guard)})
+            return True
+        if rest == ["accounts"]:
+            data = self._read_json()
+            index = data.get("index")
+            if index in ("", None):
+                index = None
+            else:
+                try:
+                    index = int(index)
+                except (TypeError, ValueError):
+                    raise WebPanelError("账号序号无效")
+            self._json({"ok": True, "result": cdt_actions.save_account(guard, data, index)})
+            return True
+        if len(rest) == 3 and rest[0] == "accounts":
+            index = self._index(rest[1], "账号")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_account(guard, index)})
+                return True
+            if rest[2] == "eip":
+                self._json({"ok": True, "result": cdt_actions.replace_eip(guard, data.get("account_id") or data.get("id"))})
+                return True
+            if rest[2] == "probe":
+                self._json({"ok": True, "result": cdt_actions.probe_account(guard, index)})
+                return True
+            if rest[2] == "groups":
+                self._json({"ok": True, "result": cdt_actions.set_account_groups(guard, index, data.get("group_ids") or [])})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_account(guard, data, index)})
+                return True
+            return False
+        if rest == ["groups"]:
+            self._json({"ok": True, "result": cdt_actions.save_group(guard, self._read_json())})
+            return True
+        if len(rest) == 3 and rest[0] == "groups":
+            index = self._index(rest[1], "分组")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_group(guard, index)})
+                return True
+            if rest[2] == "pause":
+                self._json({"ok": True, "result": cdt_actions.toggle_group(guard, index, data.get("paused"))})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_group(guard, data, index)})
+                return True
+            return False
+        if rest == ["domains"]:
+            self._json({"ok": True, "result": cdt_actions.save_domain(guard, self._read_json())})
+            return True
+        if len(rest) == 3 and rest[0] == "domains":
+            index = self._index(rest[1], "域名")
+            data = self._read_json()
+            if rest[2] == "delete":
+                self._json({"ok": True, "result": cdt_actions.delete_domain(guard, index)})
+                return True
+            if rest[2] == "assign":
+                self._json({"ok": True, "result": cdt_actions.assign_domain(guard, index, data.get("account_id"))})
+                return True
+            if rest[2] == "save":
+                self._json({"ok": True, "result": cdt_actions.save_domain(guard, data, index)})
+                return True
+            return False
+        return False
+
+    @staticmethod
+    def _index(value, label):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise WebPanelError("{}序号无效".format(label))
 
     def _handle_login(self):
         address = self.client_address[0]
@@ -7506,6 +12586,8 @@ __AG_WEB_PY_EOF__
     .input-icon:hover { color: var(--brand); background: var(--brand-soft); }
     .check-row { min-height: 42px; display: flex; align-items: center; gap: 10px; color: var(--ink-soft); font-weight: 550; }
     .check-row input { width: 18px; min-height: 18px; margin: 0; accent-color: var(--brand); }
+    .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 2px 14px; }
+    .check-grid .check-row { min-height: 34px; font-weight: 500; }
     .switch { position: relative; width: 44px; height: 25px; flex: 0 0 44px; }
     .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
     .switch span { position: absolute; inset: 0; background: var(--line-strong); border-radius: var(--pill); transition: .18s ease; }
@@ -8224,6 +13306,7 @@ __AG_WEB_PY_EOF__
       </div>
       <nav class="nav-list" aria-label="控制台视图">
         <button class="nav-item active" data-tab="dashboard" type="button"><span data-icon="layout-dashboard"></span>实例总览</button>
+        <button class="nav-item" data-tab="cdt" type="button"><span data-icon="gauge"></span>流量调度</button>
         <button class="nav-item" data-tab="telegram" type="button"><span data-icon="send"></span>Telegram</button>
         <button class="nav-item" data-tab="logs" type="button"><span data-icon="terminal"></span>运行日志</button>
         <button class="nav-item" data-tab="settings" type="button"><span data-icon="settings"></span>设置</button>
@@ -8266,6 +13349,84 @@ __AG_WEB_PY_EOF__
         </div>
         <div id="notice" class="notice" hidden><span data-icon="triangle-alert"></span><span id="noticeText"></span></div>
         <div id="instances" class="instances"></div>
+      </section>
+
+      <section id="cdtTab" class="tab-panel" hidden>
+        <div class="section-heading">
+          <div><h1>流量调度</h1><p id="cdtSummary">多账号 CDT 流量池 · 分组切换 · Cloudflare DDNS</p></div>
+          <div class="section-actions">
+            <button id="cdtDryRunButton" class="button secondary" type="button"><span data-icon="flask-conical"></span><span class="optional-label">演练调度</span></button>
+            <button id="cdtRunButton" class="button primary" type="button"><span data-icon="play"></span>立即调度</button>
+            <button id="cdtRefreshButton" class="button secondary" type="button"><span data-icon="refresh-cw"></span><span class="optional-label">刷新数据</span></button>
+            <button id="cdtSyncDnsButton" class="button secondary" type="button"><span data-icon="send"></span><span class="optional-label">同步 DNS</span></button>
+            <button id="cdtReportButton" class="button secondary" type="button"><span data-icon="calendar-clock"></span><span class="optional-label">发送日报</span></button>
+          </div>
+        </div>
+        <div class="stat-band">
+          <div class="stat"><div class="stat-icon tone-neutral" data-icon="server"></div><div><div class="stat-label">账号</div><div class="stat-value" id="cdtSummaryAccounts">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-ok" data-icon="activity"></div><div><div class="stat-label">可分配</div><div class="stat-value" id="cdtSummaryPool">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-warn" data-icon="triangle-alert"></div><div><div class="stat-label">已踢出</div><div class="stat-value" id="cdtSummaryEvicted">0</div></div></div>
+          <div class="stat"><div class="stat-icon tone-neutral" data-icon="server"></div><div><div class="stat-label">分组 / 域名</div><div class="stat-value" id="cdtSummaryGroups">0 / 0</div></div></div>
+        </div>
+        <div id="cdtNotice" class="notice" hidden><span data-icon="triangle-alert"></span><span id="cdtNoticeText"></span></div>
+
+        <div class="panel-grid">
+          <details class="panel" id="panelCdtSettings" open>
+            <summary class="panel-head" title="展开或收起调度规则"><div><h2>调度规则</h2><p>组内字段留空时跟随全局</p></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <form id="cdtSettingsForm">
+            <div class="panel-body form-grid">
+              <label class="check-row wide"><input id="cdtEnabled" type="checkbox">启用 CDT 流量调度</label>
+              <div class="field"><label for="cdtSwitchMode">全局切换模式</label><select id="cdtSwitchMode"><option value="both">定时 + 负载均衡</option><option value="time">定时轮巡</option><option value="load_balance">负载均衡</option><option value="dynamic">动态切换</option></select></div>
+              <div class="field"><label for="cdtQuotaGb">默认月度额度（GB）</label><input id="cdtQuotaGb" type="number" min="1" step="1" required></div>
+              <div class="field"><label for="cdtProtection">保护阈值（%）</label><input id="cdtProtection" type="number" min="1" max="100" step="0.5" required></div>
+              <div class="field"><label for="cdtDiffMode">差值判定</label><select id="cdtDiffMode"><option value="percent">按百分比</option><option value="gb">按 GB</option></select></div>
+              <div class="field"><label for="cdtDiffPct">差值阈值（%）</label><input id="cdtDiffPct" type="number" min="0" step="0.5" required></div>
+              <div class="field"><label for="cdtDiffGb">差值阈值（GB）</label><input id="cdtDiffGb" type="number" min="0" step="0.5" required></div>
+              <div class="field"><label for="cdtExclusion">超阈值动作</label><select id="cdtExclusion"><option value="none">只踢出，不停机</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+              <div class="field"><label for="cdtIdle">闲时动作</label><select id="cdtIdle"><option value="none">不处理</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+              <div class="field"><label for="cdtIntervalHours">间隔切换（小时）</label><input id="cdtIntervalHours" type="number" min="0" max="24" required></div>
+              <div class="field"><label for="cdtCustomMinutes">自定义间隔（分钟）</label><input id="cdtCustomMinutes" type="number" min="0" max="1440" required></div>
+              <div class="field"><label for="cdtStartTime">间隔起点</label><input id="cdtStartTime" type="time" step="1"></div>
+              <div class="field"><label for="cdtFixedTime">每天固定切换</label><input id="cdtFixedTime" type="time"></div>
+              <div class="field"><label for="cdtTimeMode">按时间切换方式</label><select id="cdtTimeMode"><option value="">自动</option><option value="interval">间隔</option><option value="fixed_time">固定时刻</option><option value="off">关闭</option></select></div>
+              <div class="field"><label for="cdtDynamicMinutes">动态模式间隔（分钟）</label><input id="cdtDynamicMinutes" type="number" min="30" max="1440" required></div>
+              <div class="field"><label for="cdtFallback">备用地址</label><input id="cdtFallback" autocomplete="off" required></div>
+              <div class="field"><label for="cdtRecovery">用量回落动作</label><select id="cdtRecovery"><option value="start">自动拉起</option><option value="keep_stopped">保持停机</option></select></div>
+              <div class="field"><label for="cdtReportTime">每日报告时间</label><input id="cdtReportTime" type="time" required></div>
+              <div class="field"><label for="cdtCheckMinutes">调度检查间隔（分钟）</label><input id="cdtCheckMinutes" type="number" min="1" max="1440" required></div>
+            </div>
+            <div class="panel-body form-grid">
+              <div class="field wide"><label for="cdtCfToken">Cloudflare API Token</label><input id="cdtCfToken" type="password" autocomplete="off" placeholder="已保存，留空不修改"><div class="muted small">需要 Zone.DNS 编辑权限；Token 只保存在权限 600 的配置文件中</div></div>
+              <div class="field"><label for="cdtCfZone">默认 Zone</label><input id="cdtCfZone" autocomplete="off" placeholder="example.com"></div>
+              <div class="field"><label for="cdtCfEmail">账户邮箱</label><input id="cdtCfEmail" autocomplete="off" placeholder="可选"></div>
+              <label class="check-row"><input id="cdtReportEnabled" type="checkbox">启用每日报告</label>
+              <label class="check-row"><input id="cdtNotifyAlarm" type="checkbox">80% 阈值告警</label>
+              <label class="check-row"><input id="cdtNotifyGroup" type="checkbox">分组切换通知</label>
+              <label class="check-row"><input id="cdtNotifyEip" type="checkbox">更换 EIP 通知</label>
+            </div>
+            <div class="panel-actions"><button class="button primary" type="submit"><span data-icon="save"></span>保存调度规则</button></div>
+            </form>
+          </details>
+        </div>
+
+        <details class="panel full" id="panelCdtAccounts" open>
+          <summary class="panel-head" title="展开或收起账号"><div><h2>账号实例</h2><p>同一 AccessKey 下多台实例共用 CDT 流量，可分别设阈值</p></div><div class="panel-head-meta"><strong id="cdtAccountCount">0 个账号</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+          <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddAccountButton" class="button primary" type="button"><span data-icon="plus"></span>添加账号</button></div>
+          <div id="cdtAccounts" class="node-list"></div>
+        </details>
+
+        <div class="panel-grid">
+          <details class="panel" id="panelCdtGroups" open>
+            <summary class="panel-head" title="展开或收起分组"><div><h2>分组</h2><p>1 个分组 = 1 个 IP 池 + 最多 1 个域名</p></div><div class="panel-head-meta"><strong id="cdtGroupCount">0 个分组</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddGroupButton" class="button secondary" type="button"><span data-icon="plus"></span>新建分组</button></div>
+            <div id="cdtGroups" class="node-list"></div>
+          </details>
+          <details class="panel" id="panelCdtDomains" open>
+            <summary class="panel-head" title="展开或收起域名"><div><h2>域名与 DDNS</h2><p>Cloudflare Zone + 记录，IP 不变不发请求</p></div><div class="panel-head-meta"><strong id="cdtDomainCount">0 个域名</strong></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
+            <div class="panel-actions" style="padding:0 18px 10px"><button id="cdtAddDomainButton" class="button secondary" type="button"><span data-icon="plus"></span>添加域名</button></div>
+            <div id="cdtDomains" class="node-list"></div>
+          </details>
+        </div>
       </section>
 
       <section id="telegramTab" class="tab-panel" hidden>
@@ -8536,6 +13697,83 @@ __AG_WEB_PY_EOF__
         <div id="discoveryList" class="node-list"></div>
       </div>
       <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button id="scanInstancesButton" class="button secondary" type="button"><span data-icon="search"></span>扫描实例</button><button id="importInstancesButton" class="button primary" type="submit" disabled><span data-icon="plus"></span>导入所选</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtAccountDialog" class="wide-dialog">
+    <form id="cdtAccountForm">
+      <div class="dialog-head"><h2 id="cdtAccountDialogTitle">添加账号</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field"><label for="cdtAccName">名称</label><input id="cdtAccName" required></div>
+          <div class="field"><label for="cdtAccRegion">Region</label><input id="cdtAccRegion" placeholder="cn-hongkong" required></div>
+          <div class="field"><label for="cdtAccInstance">实例 ID</label><input id="cdtAccInstance" placeholder="i-xxxxxxxx" required></div>
+          <div class="field"><label for="cdtAccSite">账单站点</label><select id="cdtAccSite"><option value="global">国际站</option><option value="cn">中国站</option></select></div>
+          <div class="field wide"><label for="cdtAccAk">AccessKey ID</label><input id="cdtAccAk" autocomplete="off" required></div>
+          <div class="field wide"><label for="cdtAccSk">AccessKey Secret</label><input id="cdtAccSk" type="password" autocomplete="off" placeholder="留空保留原值"><div class="muted small">用 RAM 子账号，只需 ECS/VPC/CDT 只读与开关机权限</div></div>
+          <div class="field"><label for="cdtAccQuota">月度额度（GB）</label><input id="cdtAccQuota" type="number" min="1" step="1" required></div>
+          <div class="field"><label for="cdtAccPriority">优先级</label><input id="cdtAccPriority" type="number" min="0" step="1"></div>
+          <div class="field"><label for="cdtAccProtection">保护阈值（%）</label><input id="cdtAccProtection" type="number" min="1" max="100" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccDiffPct">差值阈值（%）</label><input id="cdtAccDiffPct" type="number" min="0" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccDiffGb">差值阈值（GB）</label><input id="cdtAccDiffGb" type="number" min="0" step="0.5" placeholder="留空跟随全局"></div>
+          <div class="field"><label for="cdtAccExclusion">超阈值动作</label><select id="cdtAccExclusion"><option value="">跟随全局</option><option value="none">只踢出</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <div class="field"><label for="cdtAccRecovery">用量回落</label><select id="cdtAccRecovery"><option value="">跟随全局</option><option value="start">自动拉起</option><option value="keep_stopped">保持停机</option></select></div>
+          <div class="field"><label for="cdtAccOn">每日开机</label><input id="cdtAccOn" type="time"></div>
+          <div class="field"><label for="cdtAccOff">每日关机</label><input id="cdtAccOff" type="time"></div>
+          <div class="field wide"><label>加入分组</label><div id="cdtAccGroups" class="check-grid"></div></div>
+          <label class="check-row"><input id="cdtAccDdns" type="checkbox" checked>参与 DDNS 分配池</label>
+          <label class="check-row"><input id="cdtAccDaily" type="checkbox">启用每日开关机窗口</label>
+          <label class="check-row"><input id="cdtAccBilling" type="checkbox" checked>查询 BSS 账单</label>
+        </div>
+        <div id="cdtAccountResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存账号</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtGroupDialog">
+    <form id="cdtGroupForm">
+      <div class="dialog-head"><h2 id="cdtGroupDialogTitle">新建分组</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field wide"><label for="cdtGroupName">分组名称</label><input id="cdtGroupName" required></div>
+          <div class="field"><label for="cdtGroupMode">切换模式</label><select id="cdtGroupMode"><option value="">跟随全局</option><option value="time">定时轮巡</option><option value="load_balance">负载均衡</option><option value="dynamic">动态切换</option></select></div>
+          <div class="field"><label for="cdtGroupIntervalHours">间隔（小时）</label><input id="cdtGroupIntervalHours" type="number" min="0" max="24"></div>
+          <div class="field"><label for="cdtGroupCustomMinutes">自定义间隔（分钟）</label><input id="cdtGroupCustomMinutes" type="number" min="0" max="1440"></div>
+          <div class="field"><label for="cdtGroupStartTime">间隔起点</label><input id="cdtGroupStartTime" type="time" step="1"></div>
+          <div class="field"><label for="cdtGroupFixedTime">每天固定切换</label><input id="cdtGroupFixedTime" type="time"></div>
+          <div class="field"><label for="cdtGroupTimeMode">按时间切换方式</label><select id="cdtGroupTimeMode"><option value="">跟随</option><option value="interval">间隔</option><option value="fixed_time">固定时刻</option><option value="off">关闭</option></select></div>
+          <div class="field"><label for="cdtGroupDynamic">动态间隔（分钟）</label><input id="cdtGroupDynamic" type="number" min="30" max="1440"></div>
+          <div class="field"><label for="cdtGroupDiffMode">差值判定</label><select id="cdtGroupDiffMode"><option value="">跟随全局</option><option value="percent">按百分比</option><option value="gb">按 GB</option></select></div>
+          <div class="field"><label for="cdtGroupDiffPct">差值（%）</label><input id="cdtGroupDiffPct" type="number" min="0" step="0.5"></div>
+          <div class="field"><label for="cdtGroupDiffGb">差值（GB）</label><input id="cdtGroupDiffGb" type="number" min="0" step="0.5"></div>
+          <div class="field"><label for="cdtGroupExclusion">超阈值动作</label><select id="cdtGroupExclusion"><option value="">跟随全局</option><option value="none">只踢出</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <div class="field"><label for="cdtGroupIdle">闲时动作</label><select id="cdtGroupIdle"><option value="">跟随全局</option><option value="none">不处理</option><option value="stop">停机</option><option value="stop_charging">节省停机</option></select></div>
+          <label class="check-row wide"><input id="cdtGroupPaused" type="checkbox">暂停该分组（域名指向 0.0.0.0）</label>
+        </div>
+        <div id="cdtGroupResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存分组</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="cdtDomainDialog">
+    <form id="cdtDomainForm">
+      <div class="dialog-head"><h2 id="cdtDomainDialogTitle">添加域名</h2><button class="icon-button" type="button" data-close-dialog title="关闭" aria-label="关闭" data-icon="x"></button></div>
+      <div class="dialog-body">
+        <div class="form-grid">
+          <div class="field wide"><label for="cdtDomName">域名</label><input id="cdtDomName" placeholder="hk.example.com" required></div>
+          <div class="field"><label for="cdtDomZone">Cloudflare Zone</label><input id="cdtDomZone" placeholder="留空自动推导"></div>
+          <div class="field"><label for="cdtDomGroup">所属分组</label><select id="cdtDomGroup"><option value="">不分组</option></select></div>
+          <div class="field"><label for="cdtDomType">记录类型</label><select id="cdtDomType"><option value="A">A</option><option value="AAAA">AAAA</option><option value="CNAME">CNAME</option></select></div>
+          <div class="field"><label for="cdtDomTtl">TTL（1=自动）</label><input id="cdtDomTtl" type="number" min="1" max="86400" value="1"></div>
+          <div class="field"><label for="cdtDomPriority">优先级</label><input id="cdtDomPriority" type="number" min="0" value="0"></div>
+          <label class="check-row"><input id="cdtDomProxied" type="checkbox">启用 Cloudflare 代理</label>
+          <label class="check-row"><input id="cdtDomEnabled" type="checkbox" checked>启用该域名</label>
+        </div>
+        <div id="cdtDomainResult" class="inline-result" hidden></div>
+      </div>
+      <div class="dialog-actions"><button class="button secondary" type="button" data-close-dialog>取消</button><button class="button primary" type="submit"><span data-icon="save"></span>保存域名</button></div>
     </form>
   </dialog>
 
@@ -9151,6 +14389,7 @@ __AG_WEB_PY_EOF__
       document.querySelectorAll(".nav-item").forEach(x => x.classList.toggle("active", x === button));
       document.querySelectorAll(".tab-panel").forEach(x => x.hidden = x.id !== `${button.dataset.tab}Tab`);
       if (button.dataset.tab === "logs") loadLogs();
+      if (button.dataset.tab === "cdt") loadCdt();
       if (["telegram", "settings", "system"].includes(button.dataset.tab)) loadManagement(false);
     }));
 
@@ -9720,6 +14959,475 @@ __AG_WEB_PY_EOF__
       catch (error) { toast(error.message, true); }
     });
 
+    // ---------- CDT flow scheduling ----------
+    const cdtState = { data: null, accountIndex: null, groupIndex: null, domainIndex: null };
+
+    const CDT_MODES = { both: "定时 + 负载均衡", time: "定时轮巡", load_balance: "负载均衡", dynamic: "动态切换" };
+    const BILLING_SITES = { global: "国际站", cn: "中国站" };
+
+    function cdtActionLabel(value) {
+      return { none: "只踢出", stop: "停机", stop_charging: "节省停机" }[value] || "只踢出";
+    }
+
+    function cdtStatusBadge(status) {
+      const map = { Running: ["运行中", ""], Stopped: ["已停机", "stopped"], Starting: ["启动中", "transition"], Stopping: ["停止中", "transition"], Pending: ["创建中", "transition"] };
+      const [label, cls] = map[status] || ["未知", "unknown"];
+      return `<span class="status-badge ${cls}"><span class="dot ${cls === "stopped" ? "bad" : ""}"></span>${label}</span>`;
+    }
+
+    function cdtAccountRow(account) {
+      const percent = account.traffic_percent === null ? 0 : Math.max(0, Math.min(100, account.traffic_percent));
+      const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
+      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : `${fmtNum(account.billing_cost)} ${esc(account.billing_currency || "")}`;
+      const groups = (account.group_ids || []).join("、") || "未分组";
+      const isEcs = String(account.instance_id || "").startsWith("i-");
+      return `<div class="node-row" data-cdt-account="${account.id}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(account.name)} ${cdtStatusBadge(account.status)}</div>
+          <div class="muted small">${esc(account.region)} · ${esc(account.instance_id)} · ${esc(groups)} · ${esc(BILLING_SITES[account.site] || account.site)}</div>
+          <div class="muted small">流量 ${fmtNum(account.traffic_gb)} / ${fmtNum(account.quota_gb, 0)} GB · 账单 ${bill} · IP ${esc(account.public_ip || "无")}${account.ddns_enabled ? "" : " · 不参与 DDNS"}</div>
+          <div class="progress" style="margin-top:6px"><span class="${barClass}" style="width:${percent}%"></span></div>
+        </div>
+        <div class="node-actions" style="flex-direction:column;align-items:flex-end">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            <button class="button small secondary" type="button" data-cdt-account-action="probe">探测</button>
+            <button class="button small secondary" type="button" data-cdt-account-action="edit">编辑</button>
+            ${isEcs ? '<button class="button small warning" type="button" data-cdt-account-action="eip">换 EIP</button>' : ""}
+            <button class="button small danger" type="button" data-cdt-account-action="delete">删除</button>
+          </div>
+          <div class="muted small">阈值 ${account.protection_threshold_pct ? esc(fmtNum(account.protection_threshold_pct, 0)) + "%" : "跟随"} · 动作 ${cdtActionLabel(account.exclusion_action || "none")}</div>
+        </div>
+      </div>`;
+    }
+
+    function cdtGroupRow(group) {
+      const mode = group.switch_mode ? CDT_MODES[group.switch_mode] || group.switch_mode : "跟随全局";
+      const interval = group.custom_interval_minutes ? `${group.custom_interval_minutes} 分钟` : group.interval_hours ? `${group.interval_hours} 小时` : "跟随";
+      return `<div class="node-row" data-cdt-group="${group.index}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(group.name)} ${group.paused ? '<span class="status-badge stopped">已暂停</span>' : ""}</div>
+          <div class="muted small">${mode} · 间隔 ${interval} · 固定切换 ${esc(group.fixed_switch_time || "未设置")}</div>
+        </div>
+        <div class="node-actions">
+          <button class="button small secondary" type="button" data-cdt-group-action="pause">${group.paused ? "恢复" : "暂停"}</button>
+          <button class="button small secondary" type="button" data-cdt-group-action="edit">编辑</button>
+          <button class="button small danger" type="button" data-cdt-group-action="delete">删除</button>
+        </div>
+      </div>`;
+    }
+
+    function cdtDomainRow(domain, accounts) {
+      const account = accounts.find(item => item.id === domain.current_account_id);
+      const badges = [];
+      if (!domain.enabled) badges.push("已停用");
+      if (domain.fallback_active) badges.push("备用地址");
+      if (domain.proxied) badges.push("CF 代理");
+      return `<div class="node-row" data-cdt-domain="${domain.index}">
+        <div style="min-width:0;flex:1 1 auto">
+          <div class="node-name">${esc(domain.name)} ${badges.map(b => `<span class="status-badge">${esc(b)}</span>`).join(" ")}</div>
+          <div class="muted small">${esc(domain.record_type)} · 分组 ${esc(domain.group || "未分组")} · TTL ${domain.ttl} · 优先级 ${domain.priority}</div>
+          <div class="muted small">当前指向：${esc(account ? account.name : "未分配")} · ${esc(domain.current_ip || "无 IP")}</div>
+        </div>
+        <div class="node-actions">
+          <button class="button small secondary" type="button" data-cdt-domain-action="assign">指定实例</button>
+          <button class="button small secondary" type="button" data-cdt-domain-action="edit">编辑</button>
+          <button class="button small danger" type="button" data-cdt-domain-action="delete">删除</button>
+        </div>
+      </div>`;
+    }
+
+    function renderCdt(data) {
+      cdtState.data = data;
+      const accounts = data.accounts || [], groups = data.groups || [], domains = data.domains || [];
+      const evicted = new Set(data.state.evicted_ids || []);
+      $("cdtSummaryAccounts").textContent = accounts.length;
+      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || data.settings.protection_threshold_pct) && !evicted.has(item.id)).length;
+      $("cdtSummaryEvicted").textContent = evicted.size;
+      $("cdtSummaryGroups").textContent = `${groups.length} / ${domains.length}`;
+      $("cdtSummary").textContent = data.state.last_planned_at ? `上次调度 ${fmtDate(data.state.last_planned_at)} · ${data.state.last_summary || ""}` : "尚未执行调度";
+      const notices = [];
+      notices.push(data.enabled ? "调度已启用" : "调度未启用（仅监控，不开关机、不切 DNS）");
+      (data.state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
+      $("cdtNotice").hidden = !notices.length;
+      $("cdtNoticeText").textContent = notices.join("；");
+
+      const settings = data.settings;
+      $("cdtEnabled").checked = settings.enabled === undefined ? data.enabled : data.enabled;
+      $("cdtSwitchMode").value = settings.switch_mode;
+      $("cdtQuotaGb").value = settings.quota_gb;
+      $("cdtProtection").value = settings.protection_threshold_pct;
+      $("cdtDiffMode").value = settings.switch_diff_mode;
+      $("cdtDiffPct").value = settings.switch_diff_pct;
+      $("cdtDiffGb").value = settings.switch_diff_gb;
+      $("cdtExclusion").value = settings.exclusion_action;
+      $("cdtIdle").value = settings.idle_action;
+      $("cdtIntervalHours").value = settings.interval_hours;
+      $("cdtCustomMinutes").value = settings.custom_interval_minutes;
+      $("cdtStartTime").value = (settings.interval_start_time || "00:00:00").slice(0, 8);
+      $("cdtFixedTime").value = settings.fixed_switch_time || "";
+      $("cdtTimeMode").value = settings.time_switch_mode || "";
+      $("cdtDynamicMinutes").value = settings.dynamic_interval_minutes;
+      $("cdtFallback").value = settings.fallback_address;
+      $("cdtRecovery").value = settings.threshold_recovery_action;
+      $("cdtReportTime").value = settings.daily_report_time || "00:00";
+      $("cdtCheckMinutes").value = settings.check_interval_minutes;
+      $("cdtCfToken").value = "";
+      $("cdtCfToken").placeholder = settings.cloudflare_configured ? "已保存，留空不修改" : "尚未配置，请输入 API Token";
+      $("cdtCfZone").value = settings.cloudflare_zone || "";
+      $("cdtCfEmail").value = settings.cloudflare_email || "";
+      $("cdtReportEnabled").checked = settings.daily_report_enabled;
+      $("cdtNotifyAlarm").checked = settings.notify_threshold_alarm;
+      $("cdtNotifyGroup").checked = settings.notify_group_change;
+      $("cdtNotifyEip").checked = settings.notify_eip_replace;
+
+      $("cdtAccountCount").textContent = `${accounts.length} 个账号`;
+      $("cdtAccounts").innerHTML = accounts.length ? accounts.map(cdtAccountRow).join("") : '<div class="node-row muted">尚未添加账号</div>';
+      $("cdtGroupCount").textContent = `${groups.length} 个分组`;
+      $("cdtGroups").innerHTML = groups.length ? groups.map(cdtGroupRow).join("") : '<div class="node-row muted">尚未创建分组</div>';
+      $("cdtDomainCount").textContent = `${domains.length} 个域名`;
+      $("cdtDomains").innerHTML = domains.length ? domains.map(item => cdtDomainRow(item, accounts)).join("") : '<div class="node-row muted">尚未添加域名</div>';
+    }
+
+    async function loadCdt(showErrors = true) {
+      try { renderCdt(await api("/api/cdt")); }
+      catch (error) { if (showErrors) toast(error.message, true); }
+    }
+
+    function cdtSettingsPayload() {
+      return {
+        enabled: $("cdtEnabled").checked,
+        switch_mode: $("cdtSwitchMode").value,
+        quota_gb: Number($("cdtQuotaGb").value),
+        protection_threshold_pct: Number($("cdtProtection").value),
+        switch_diff_mode: $("cdtDiffMode").value,
+        switch_diff_pct: Number($("cdtDiffPct").value),
+        switch_diff_gb: Number($("cdtDiffGb").value),
+        exclusion_action: $("cdtExclusion").value,
+        idle_action: $("cdtIdle").value,
+        interval_hours: Number($("cdtIntervalHours").value),
+        custom_interval_minutes: Number($("cdtCustomMinutes").value),
+        interval_start_time: $("cdtStartTime").value || "00:00:00",
+        fixed_switch_time: $("cdtFixedTime").value || "",
+        time_switch_mode: $("cdtTimeMode").value,
+        dynamic_interval_minutes: Number($("cdtDynamicMinutes").value),
+        fallback_address: $("cdtFallback").value.trim(),
+        threshold_recovery_action: $("cdtRecovery").value,
+        daily_report_time: $("cdtReportTime").value,
+        check_interval_minutes: Number($("cdtCheckMinutes").value),
+        cloudflare_token: $("cdtCfToken").value,
+        cloudflare_zone: $("cdtCfZone").value.trim(),
+        cloudflare_email: $("cdtCfEmail").value.trim(),
+        daily_report_enabled: $("cdtReportEnabled").checked,
+        notify_threshold_alarm: $("cdtNotifyAlarm").checked,
+        notify_group_change: $("cdtNotifyGroup").checked,
+        notify_eip_replace: $("cdtNotifyEip").checked,
+      };
+    }
+
+    $("cdtSettingsForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const submit = event.currentTarget.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      try { await api("/api/cdt/settings", { method: "POST", body: cdtSettingsPayload() }); toast("调度规则已保存"); $("cdtCfToken").value = ""; await loadCdt(); }
+      catch (error) { toast(error.message, true); }
+      finally { submit.disabled = false; }
+    });
+
+    async function runCdt(dryRun) {
+      const button = dryRun ? $("cdtDryRunButton") : $("cdtRunButton");
+      button.disabled = true;
+      try {
+        const data = await api("/api/cdt/run", { method: "POST", body: { dry_run: dryRun } });
+        const result = data.result || {};
+        const execution = result.execution || {};
+        toast(`${dryRun ? "演练完成" : "调度完成"}：动作 ${(execution.executed || []).length} 条，失败 ${(execution.failed || []).length} 条`);
+        await loadCdt(false);
+      } catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    }
+    $("cdtRunButton").addEventListener("click", () => runCdt(false));
+    $("cdtDryRunButton").addEventListener("click", () => runCdt(true));
+    $("cdtRefreshButton").addEventListener("click", async () => {
+      const button = $("cdtRefreshButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/refresh", { method: "POST", body: {} }); toast(`刷新完成，错误 ${(data.result.errors || []).length} 条`); await loadCdt(false); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+    $("cdtSyncDnsButton").addEventListener("click", async () => {
+      const button = $("cdtSyncDnsButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/dns/sync", { method: "POST", body: {} }); const items = data.result.results || []; toast(`DNS 同步完成：${items.length} 个域名`); await loadCdt(false); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+    $("cdtReportButton").addEventListener("click", async () => {
+      const button = $("cdtReportButton");
+      button.disabled = true;
+      try { const data = await api("/api/cdt/report/send", { method: "POST", body: {} }); toast(`日报已发送（${data.result.chunks} 条消息）`); }
+      catch (error) { toast(error.message, true); }
+      finally { button.disabled = false; }
+    });
+
+    function cdtGroupOptions(selected) {
+      const groups = (cdtState.data?.groups || []);
+      return groups.map(group => `<option value="${esc(group.name)}" ${group.name === selected ? "selected" : ""}>${esc(group.name)}</option>`).join("");
+    }
+
+    function openCdtAccountDialog(index) {
+      const accounts = cdtState.data?.accounts || [];
+      const account = index === null ? null : accounts[index];
+      cdtState.accountIndex = index;
+      $("cdtAccountDialogTitle").textContent = account ? "编辑账号" : "添加账号";
+      $("cdtAccName").value = account?.name || "";
+      $("cdtAccRegion").value = account?.region || "cn-hongkong";
+      $("cdtAccInstance").value = account?.instance_id || "";
+      $("cdtAccSite").value = account?.site || "global";
+      $("cdtAccAk").value = "";
+      $("cdtAccAk").placeholder = account?.access_key_configured ? "已保存，留空不修改" : "LTAI...";
+      $("cdtAccSk").value = "";
+      $("cdtAccQuota").value = account?.quota_gb || 200;
+      $("cdtAccPriority").value = account?.priority ?? 0;
+      $("cdtAccProtection").value = account?.protection_threshold_pct ?? "";
+      $("cdtAccDiffPct").value = account?.switch_diff_pct ?? "";
+      $("cdtAccDiffGb").value = account?.switch_diff_gb ?? "";
+      $("cdtAccExclusion").value = account?.exclusion_action || "";
+      $("cdtAccRecovery").value = account?.recovery_action || "";
+      $("cdtAccOn").value = account?.daily_on_time || "08:00";
+      $("cdtAccOff").value = account?.daily_off_time || "20:00";
+      $("cdtAccDdns").checked = account?.ddns_enabled !== false;
+      $("cdtAccDaily").checked = Boolean(account?.daily_schedule_enabled);
+      $("cdtAccBilling").checked = account?.billing_enabled !== false;
+      const groups = cdtState.data?.groups || [];
+      const selected = new Set(account?.group_ids || []);
+      $("cdtAccGroups").innerHTML = groups.length ? groups.map(group => `<label class="check-row"><input type="checkbox" value="${esc(group.name)}" ${selected.has(group.name) ? "checked" : ""}>${esc(group.name)}</label>`).join("") : '<div class="muted small">尚未创建分组</div>';
+      setInlineResult($("cdtAccountResult"), "");
+      $("cdtAccountDialog").showModal();
+    }
+
+    $("cdtAddAccountButton").addEventListener("click", () => openCdtAccountDialog(null));
+    $("cdtAccountForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const body = {
+        name: $("cdtAccName").value.trim(),
+        region: $("cdtAccRegion").value.trim(),
+        instance_id: $("cdtAccInstance").value.trim(),
+        site: $("cdtAccSite").value,
+        access_key_id: $("cdtAccAk").value.trim(),
+        access_key_secret: $("cdtAccSk").value,
+        quota_gb: Number($("cdtAccQuota").value),
+        priority: Number($("cdtAccPriority").value || 0),
+        protection_threshold_pct: $("cdtAccProtection").value === "" ? "" : Number($("cdtAccProtection").value),
+        switch_diff_pct: $("cdtAccDiffPct").value === "" ? "" : Number($("cdtAccDiffPct").value),
+        switch_diff_gb: $("cdtAccDiffGb").value === "" ? "" : Number($("cdtAccDiffGb").value),
+        exclusion_action: $("cdtAccExclusion").value,
+        recovery_action: $("cdtAccRecovery").value,
+        daily_on_time: $("cdtAccOn").value || "08:00",
+        daily_off_time: $("cdtAccOff").value || "20:00",
+        ddns_enabled: $("cdtAccDdns").checked,
+        daily_schedule_enabled: $("cdtAccDaily").checked,
+        billing_enabled: $("cdtAccBilling").checked,
+        group_ids: Array.from($("cdtAccGroups").querySelectorAll("input:checked")).map(input => input.value),
+      };
+      const index = cdtState.accountIndex;
+      const path = index === null ? "/api/cdt/accounts" : `/api/cdt/accounts/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtAccountDialog").close();
+        toast(index === null ? "账号已添加" : "账号已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtAccountResult"), error.message, true); }
+    });
+
+    $("cdtAccounts").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-account-action]");
+      if (!button) return;
+      const row = button.closest("[data-cdt-account]");
+      const id = row.dataset.cdtAccount;
+      const accounts = cdtState.data?.accounts || [];
+      const index = accounts.findIndex(item => item.id === id);
+      const account = accounts[index];
+      if (!account) return;
+      const action = button.dataset.cdtAccountAction;
+      if (action === "edit") { openCdtAccountDialog(index); return; }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除账号", message: `确认删除 ${account.name}？该实例不再参与调度。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/accounts/${index}/delete`, { method: "POST", body: {} }); toast("账号已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "probe") {
+        button.disabled = true;
+        try {
+          const data = await api(`/api/cdt/accounts/${index}/probe`, { method: "POST", body: {} });
+          const result = data.result;
+          toast(`探测完成：${result.instance.status || "未知"} · 流量 ${fmtNum(result.traffic_gb)} GB${result.eip ? ` · EIP ${result.eip.ip}` : ""}`);
+        } catch (error) { toast(error.message, true); }
+        finally { button.disabled = false; }
+        return;
+      }
+      if (action === "eip") {
+        const confirmed = await confirmAction({ title: "更换 EIP", message: `为 ${account.name} 分配新 EIP 并释放旧 IP（${account.public_ip || "无"}）？期间实例公网会短暂中断。`, confirmText: "开始更换", tone: "warning" });
+        if (!confirmed) return;
+        button.disabled = true;
+        toast("正在更换 EIP，可能需要 1-2 分钟");
+        try {
+          const data = await api(`/api/cdt/accounts/${index}/eip`, { method: "POST", body: { account_id: id } });
+          const result = data.result || {};
+          toast(`EIP 已更换：${result.old_ip} → ${result.new_ip}${result.warning ? "（有告警）" : ""}`);
+          await loadCdt(false);
+        } catch (error) { toast(error.message, true); }
+        finally { button.disabled = false; }
+      }
+    });
+
+    function openCdtGroupDialog(index) {
+      const groups = cdtState.data?.groups || [];
+      const group = index === null ? null : groups[index];
+      cdtState.groupIndex = index;
+      $("cdtGroupDialogTitle").textContent = group ? "编辑分组" : "新建分组";
+      $("cdtGroupName").value = group?.name || "";
+      $("cdtGroupMode").value = group?.switch_mode || "";
+      $("cdtGroupIntervalHours").value = group?.interval_hours ?? "";
+      $("cdtGroupCustomMinutes").value = group?.custom_interval_minutes ?? "";
+      $("cdtGroupStartTime").value = (group?.interval_start_time || "").slice(0, 8);
+      $("cdtGroupFixedTime").value = group?.fixed_switch_time || "";
+      $("cdtGroupTimeMode").value = group?.time_switch_mode || "";
+      $("cdtGroupDynamic").value = group?.dynamic_interval_minutes ?? "";
+      $("cdtGroupDiffMode").value = group?.switch_diff_mode || "";
+      $("cdtGroupDiffPct").value = group?.switch_diff_pct ?? "";
+      $("cdtGroupDiffGb").value = group?.switch_diff_gb ?? "";
+      $("cdtGroupExclusion").value = group?.exclusion_action || "";
+      $("cdtGroupIdle").value = group?.idle_action || "";
+      $("cdtGroupPaused").checked = Boolean(group?.paused);
+      setInlineResult($("cdtGroupResult"), "");
+      $("cdtGroupDialog").showModal();
+    }
+
+    $("cdtAddGroupButton").addEventListener("click", () => openCdtGroupDialog(null));
+    $("cdtGroupForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const numberOrNull = id => $(id).value === "" ? null : Number($(id).value);
+      const body = {
+        name: $("cdtGroupName").value.trim(),
+        switch_mode: $("cdtGroupMode").value,
+        interval_hours: numberOrNull("cdtGroupIntervalHours"),
+        custom_interval_minutes: numberOrNull("cdtGroupCustomMinutes"),
+        interval_start_time: $("cdtGroupStartTime").value || "",
+        fixed_switch_time: $("cdtGroupFixedTime").value || "",
+        time_switch_mode: $("cdtGroupTimeMode").value,
+        dynamic_interval_minutes: numberOrNull("cdtGroupDynamic"),
+        switch_diff_mode: $("cdtGroupDiffMode").value,
+        switch_diff_pct: numberOrNull("cdtGroupDiffPct"),
+        switch_diff_gb: numberOrNull("cdtGroupDiffGb"),
+        exclusion_action: $("cdtGroupExclusion").value,
+        idle_action: $("cdtGroupIdle").value,
+        paused: $("cdtGroupPaused").checked,
+      };
+      const index = cdtState.groupIndex;
+      const path = index === null ? "/api/cdt/groups" : `/api/cdt/groups/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtGroupDialog").close();
+        toast(index === null ? "分组已创建" : "分组已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtGroupResult"), error.message, true); }
+    });
+
+    $("cdtGroups").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-group-action]");
+      if (!button) return;
+      const index = Number(button.closest("[data-cdt-group]").dataset.cdtGroup);
+      const action = button.dataset.cdtGroupAction;
+      const group = (cdtState.data?.groups || [])[index];
+      if (!group) return;
+      if (action === "edit") { openCdtGroupDialog(index); return; }
+      if (action === "pause") {
+        try { await api(`/api/cdt/groups/${index}/pause`, { method: "POST", body: { paused: !group.paused } }); toast(group.paused ? "分组已恢复" : "分组已暂停，域名将指向 0.0.0.0"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除分组", message: `确认删除分组 ${group.name}？组内账号与域名会被移出分组，不会被删除。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/groups/${index}/delete`, { method: "POST", body: {} }); toast("分组已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+      }
+    });
+
+    function openCdtDomainDialog(index) {
+      const domains = cdtState.data?.domains || [];
+      const domain = index === null ? null : domains[index];
+      cdtState.domainIndex = index;
+      $("cdtDomainDialogTitle").textContent = domain ? "编辑域名" : "添加域名";
+      $("cdtDomName").value = domain?.name || "";
+      $("cdtDomZone").value = domain?.zone || "";
+      $("cdtDomGroup").innerHTML = '<option value="">不分组</option>' + cdtGroupOptions(domain?.group || "");
+      $("cdtDomType").value = domain?.record_type || "A";
+      $("cdtDomTtl").value = domain?.ttl || 1;
+      $("cdtDomPriority").value = domain?.priority ?? 0;
+      $("cdtDomProxied").checked = Boolean(domain?.proxied);
+      $("cdtDomEnabled").checked = domain ? domain.enabled !== false : true;
+      setInlineResult($("cdtDomainResult"), "");
+      $("cdtDomainDialog").showModal();
+    }
+
+    $("cdtAddDomainButton").addEventListener("click", () => openCdtDomainDialog(null));
+    $("cdtDomainForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const body = {
+        name: $("cdtDomName").value.trim(),
+        zone: $("cdtDomZone").value.trim(),
+        group: $("cdtDomGroup").value,
+        record_type: $("cdtDomType").value,
+        ttl: Number($("cdtDomTtl").value || 1),
+        priority: Number($("cdtDomPriority").value || 0),
+        proxied: $("cdtDomProxied").checked,
+        enabled: $("cdtDomEnabled").checked,
+      };
+      const index = cdtState.domainIndex;
+      const path = index === null ? "/api/cdt/domains" : `/api/cdt/domains/${index}/save`;
+      try {
+        await api(path, { method: "POST", body });
+        $("cdtDomainDialog").close();
+        toast(index === null ? "域名已添加" : "域名已保存");
+        await loadCdt(false);
+      } catch (error) { setInlineResult($("cdtDomainResult"), error.message, true); }
+    });
+
+    $("cdtDomains").addEventListener("click", async event => {
+      const button = event.target.closest("button[data-cdt-domain-action]");
+      if (!button) return;
+      const index = Number(button.closest("[data-cdt-domain]").dataset.cdtDomain);
+      const domain = (cdtState.data?.domains || [])[index];
+      if (!domain) return;
+      const action = button.dataset.cdtDomainAction;
+      if (action === "edit") { openCdtDomainDialog(index); return; }
+      if (action === "delete") {
+        const confirmed = await confirmAction({ title: "删除域名", message: `确认删除 ${domain.name}？不会删除 Cloudflare 上的记录。`, confirmText: "删除" });
+        if (!confirmed) return;
+        try { await api(`/api/cdt/domains/${index}/delete`, { method: "POST", body: {} }); toast("域名已删除"); await loadCdt(false); }
+        catch (error) { toast(error.message, true); }
+        return;
+      }
+      if (action === "assign") {
+        const accounts = cdtState.data?.accounts || [];
+        const choice = window.prompt(`指定实例（留空 = 释放为备用地址）\n可用：\n${accounts.map((item, i) => `${i + 1}. ${item.name}`).join("\n")}`);
+        if (choice === null) return;
+        let accountId = "";
+        const matched = accounts[Number(choice) - 1];
+        if (choice.trim() === "") accountId = "";
+        else if (matched) accountId = matched.id;
+        else accountId = choice.trim();
+        try {
+          await api(`/api/cdt/domains/${index}/assign`, { method: "POST", body: { account_id: accountId } });
+          toast("已更新域名指向");
+          await loadCdt(false);
+        } catch (error) { toast(error.message, true); }
+      }
+    });
+
     applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
 
     (async function init() {
@@ -9763,6 +15471,11 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
+import aliyun_rpc
+import cdt_engine
+import cdt_panel
+import ddns
+import notify_templates
 
 try:
     import fcntl
@@ -9842,6 +15555,11 @@ DEFAULT_CONFIG = {
     },
     "s3_backup": dict(s3_backup.DEFAULT_CONFIG),
     "users": [],
+    "accounts": [],
+    "groups": [],
+    "domains": [],
+    "cdt": dict(cdt_engine.DEFAULT_CDT_CONFIG),
+    "cdt_last_planned_at": "",
 }
 
 DEFAULT_BILLING = {
@@ -10230,6 +15948,61 @@ def validate_config(config):
                 normalize_stop_mode(user["stop_mode"])
             except GuardError as exc:
                 raise GuardError("第 {} 个实例的停机模式无效: {}".format(index, exc))
+    validate_cdt_config(config)
+
+
+def validate_cdt_config(config):
+    """Validate the account/group/domain blocks used by CDT scheduling."""
+    for field, label in (
+        ("accounts", "账号"),
+        ("groups", "分组"),
+        ("domains", "域名"),
+    ):
+        value = config.get(field, [])
+        if value is None:
+            config[field] = []
+            continue
+        if not isinstance(value, list):
+            raise GuardError("{} 必须是数组".format(field))
+    accounts = config.get("accounts") or []
+    seen = set()
+    for index, account in enumerate(accounts, 1):
+        if not isinstance(account, dict):
+            raise GuardError("第 {} 个账号不是对象".format(index))
+        for field in ("name", "access_key_id", "access_key_secret", "region", "instance_id"):
+            if not str(account.get(field, "")).strip():
+                raise GuardError("第 {} 个账号缺少 {}".format(index, field))
+        identity = (
+            str(account["access_key_id"]).strip(),
+            str(account["region"]).strip(),
+            str(account["instance_id"]).strip(),
+        )
+        if identity in seen:
+            raise GuardError("第 {} 个账号重复配置".format(index))
+        seen.add(identity)
+        try:
+            quota = float(account.get("quota_gb", 200) or 200)
+        except (TypeError, ValueError):
+            raise GuardError("第 {} 个账号的 quota_gb 无效".format(index))
+        if quota <= 0:
+            raise GuardError("第 {} 个账号的 quota_gb 必须大于 0".format(index))
+        if "ddns_enabled" in account and not isinstance(account["ddns_enabled"], bool):
+            raise GuardError("第 {} 个账号的 ddns_enabled 必须是布尔值".format(index))
+        groups = account.get("group_ids") or []
+        if not isinstance(groups, list):
+            raise GuardError("第 {} 个账号的 group_ids 必须是数组".format(index))
+        on_time = str(account.get("daily_on_time") or "")
+        off_time = str(account.get("daily_off_time") or "")
+        for value, label in ((on_time, "开机时间"), (off_time, "关机时间")):
+            if value:
+                try:
+                    normalize_schedule_time(value, label)
+                except GuardError as exc:
+                    raise GuardError("第 {} 个账号的{}".format(index, exc))
+    try:
+        cdt_engine.validate_cdt_config(config)
+    except cdt_engine.CdtEngineError as exc:
+        raise GuardError(str(exc))
 
 
 def validate_telegram_config(telegram):
@@ -12317,7 +18090,210 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
             "cycle_error" if error_count else "cycle_ok",
             "{} 个错误".format(error_count) if error_count else "检测完成",
         )
+    # ``no_notify`` only suppresses outbound messages; the scheduling round
+    # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
+    # silently skip every DNS/switch decision. The cycle lock is already held
+    # here, so call the panel layer directly instead of re-entering the lock.
+    try:
+        run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=not no_notify,
+            force=True,
+        )
+    except Exception as exc:
+        LOGGER.error(
+            "CDT 流量调度本轮失败: %s",
+            compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
+        )
     return 1 if error_count else 0
+
+
+def cdt_configured(config):
+    try:
+        return bool(cdt_engine.cdt_config(config).get("enabled"))
+    except Exception:
+        return False
+
+
+def cdt_event_notifier(config):
+    """Build the ``notify(event, title, body)`` callback used by the engine."""
+    telegram = config.get("telegram", {})
+    cdt = cdt_engine.cdt_config(config)
+    enabled_events = {
+        "threshold_alarm": bool(cdt.get("notify_threshold_alarm", True)),
+        "group_change": bool(cdt.get("notify_group_change", True)),
+        "eip_replace": bool(cdt.get("notify_eip_replace", True)),
+    }
+
+    def notify(event, title, body):
+        if not enabled_events.get(event, True):
+            return
+        text = notify_templates.event_message(event, title, body)
+        try:
+            send_telegram_message(telegram, text)
+        except Exception as exc:
+            LOGGER.warning(
+                "CDT 事件通知发送失败（%s）: %s",
+                event,
+                compact_error(exc, secrets=telegram_secrets(telegram)),
+            )
+
+    return notify
+
+
+def cdt_interval_due(config, state, now=None, force=False):
+    """Respect ``check_interval_minutes`` for the scheduling round.
+
+    The scheduler ticks on the instance interval (often 60s), while the flow
+    layer may only want to re-read accounts every N minutes. Manual runs pass
+    ``force=True``.
+    """
+    if force:
+        return True
+    cdt = cdt_engine.cdt_config(config)
+    minutes = max(1, int(cdt.get("check_interval_minutes") or 5))
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    last = str(cdt_state.get("last_refresh_at") or "")
+    if not last:
+        return True
+    try:
+        previous = dt.datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True
+    now = now or dt.datetime.now().astimezone()
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=now.tzinfo)
+    return (now - previous).total_seconds() >= minutes * 60
+
+
+def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Refresh accounts, reconcile groups, execute actions, sync DDNS.
+
+    This is the single place that takes the cycle lock for flow scheduling, so
+    callers (web, bot, CLI) must not wrap it again.
+    """
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    with cycle_lock() as locked:
+        if not locked:
+            LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
+            return None
+        return run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=notify_events,
+            force=force,
+        )
+
+
+def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Scheduling body; the caller must already hold the cycle lock."""
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    state = load_state()
+    now = started_at or dt.datetime.now().astimezone()
+    if not cdt_interval_due(config, state, now, force=force):
+        return None
+    notify = cdt_event_notifier(config) if notify_events else None
+    result = cdt_panel.run_round(config, state, now=now, notify=notify, dry_run=dry_run)
+    if not dry_run:
+        with config_lock():
+            current = load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            current["groups"] = config.get("groups", current.get("groups", []))
+            current["domains"] = config.get("domains", current.get("domains", []))
+            current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+            atomic_write_json(CONFIG_FILE, current, mode=0o600)
+        save_state(state)
+    if result and result.get("summary"):
+        LOGGER.info("CDT 调度%s: %s", "演练" if dry_run else "", result["summary"])
+    if result and result.get("execution") and (dry_run or notify_events):
+        if dry_run:
+            planned = (result.get("plan") or {}).get("actions") or []
+            if planned:
+                LOGGER.info("CDT 演练计划 %s 条动作", len(planned))
+        failed = result["execution"].get("failed") or []
+        if failed:
+            LOGGER.warning("CDT 调度有 %s 个动作失败", len(failed))
+    if not dry_run:
+        send_daily_report_if_due(config, now)
+    return result
+
+
+def send_daily_report_if_due(config=None, now=None):
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("daily_report_enabled", True):
+        return None
+    telegram = config.get("telegram", {})
+    # Without a token/chat id every round would log the same failure; let the
+    # operator see it once per day instead of once per cycle.
+    if not str(telegram.get("bot_token") or "").strip() or not str(
+        telegram.get("chat_id") or ""
+    ).strip():
+        return None
+    now = now or dt.datetime.now().astimezone()
+    today = now.strftime("%Y-%m-%d")
+    state = load_state()
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    if cdt_state.get("daily_report_date") == today:
+        return None
+    hour, minute = cdt_engine.parse_hhmm(cdt.get("daily_report_time") or "00:00")
+    if now.hour * 60 + now.minute < hour * 60 + minute:
+        return None
+    try:
+        chunks = cdt_panel.daily_report_chunks(config, now=now, state=state)
+    except Exception as exc:
+        LOGGER.error("CDT 日报生成失败: %s", compact_error(exc))
+        return None
+    if not chunks:
+        return None
+    for chunk in chunks:
+        try:
+            send_telegram_message(telegram, chunk["text"])
+        except Exception as exc:
+            LOGGER.warning("CDT 日报发送失败: %s", compact_error(exc))
+            return None
+    cdt_state["daily_report_date"] = today
+    state["cdt"] = cdt_state
+    save_state(state)
+    return len(chunks)
+
+
+def replace_instance_eip(config, account_id, dry_run=False):
+    """Swap one instance EIP and persist the new IP. Used by web/Bot/CLI."""
+    config = config or load_config()
+    accounts = cdt_panel.configured_accounts(config)
+    target = None
+    for account in accounts:
+        if str(account.get("id")) == str(account_id) or str(
+            account.get("instance_id")
+        ) == str(account_id):
+            target = account
+            break
+    if target is None:
+        raise cdt_panel.CdtPanelError("实例不存在: {}".format(account_id))
+    if dry_run:
+        current = cdt_panel.client_for(target).describe_eip_for_instance(
+            str(target.get("instance_id") or "")
+        )
+        return {"dry_run": True, "instance": target.get("name"), "current_eip": current}
+    result = cdt_panel.replace_eip(target, config, notify=cdt_event_notifier(config))
+    with config_lock():
+        current = load_config()
+        for entry in current.get("accounts") or []:
+            if str(entry.get("id")) == str(target.get("id")):
+                entry["public_ip"] = result["new_ip"]
+        current["domains"] = config.get("domains", current.get("domains", []))
+        atomic_write_json(CONFIG_FILE, current, mode=0o600)
+    return result
 
 
 def refresh_billing_cache(started_at=None):
@@ -12857,6 +18833,7 @@ import backup_manager
 import s3_backup
 import telegram_proxy
 import web_panel
+import cdt_menu
 
 
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
@@ -12866,8 +18843,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.6.25"
-LOCAL_RELEASE_ID = "0fcf8b872c5bfe8fe76a90dce823f519202af1b18a0158d10f27cb5ef8ba6416"
+APP_VERSION = "1.7.0"
+LOCAL_RELEASE_ID = "5fd0b58d7ae027c6bf2f7afad610e9e6ec99f28e09ef038482a4d12c0cbafd9c"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
@@ -14771,7 +20748,8 @@ def menu():
         print("19) 退出")
         print("20) AWS S3 自动备份")
         print("21) 重置网页登录密码")
-        choice = prompt_int("请输入序号", 19, 1, 21)
+        print("22) CDT 流量调度（分组 / DDNS / EIP）")
+        choice = prompt_int("请输入序号", 19, 1, 22)
         try:
             if choice == 1:
                 show_status(config)
@@ -14817,6 +20795,8 @@ def menu():
                 s3_backup_menu(config)
             elif choice == 21:
                 reset_web_password(config)
+            elif choice == 22:
+                cdt_menu.cdt_menu(guard)
         except KeyboardInterrupt:
             print("\n操作已取消。")
         if choice != 19:
@@ -15251,7 +21231,7 @@ rm -rf "$APP_DIR"
 printf '%s\n' "阿里云保活程序已卸载。"
 __AG_UNINSTALL_SH_EOF__
     chmod 700 "$APP_DIR/control.sh" "$APP_DIR/uninstall.sh"
-    chmod 700 "$APP_DIR/aliyun_guard.py" "$APP_DIR/manager.py" "$APP_DIR/backup_manager.py" "$APP_DIR/s3_backup.py" "$APP_DIR/watchdog.py" "$APP_DIR/telegram_proxy.py" "$APP_DIR/telegram_control.py" "$APP_DIR/web_actions.py" "$APP_DIR/web_panel.py"
+    chmod 700 "$APP_DIR/aliyun_guard.py" "$APP_DIR/manager.py" "$APP_DIR/backup_manager.py" "$APP_DIR/s3_backup.py" "$APP_DIR/watchdog.py" "$APP_DIR/telegram_proxy.py" "$APP_DIR/telegram_control.py" "$APP_DIR/web_actions.py" "$APP_DIR/web_panel.py" "$APP_DIR/cdt_engine.py" "$APP_DIR/cdt_panel.py" "$APP_DIR/cdt_actions.py" "$APP_DIR/cdt_bot.py" "$APP_DIR/aliyun_rpc.py" "$APP_DIR/ddns.py" "$APP_DIR/notify_templates.py" "$APP_DIR/cdt_menu.py"
     chmod 600 "$APP_DIR/web_panel.html"
     chmod 700 "$APP_DIR"
     chmod 700 "$APP_DIR/logs"
@@ -15266,6 +21246,13 @@ __AG_UNINSTALL_SH_EOF__
         "$APP_DIR/telegram_proxy.py" \
         "$APP_DIR/telegram_control.py" \
         "$APP_DIR/web_actions.py" \
+        "$APP_DIR/cdt_engine.py" \
+        "$APP_DIR/cdt_panel.py" \
+        "$APP_DIR/cdt_actions.py" \
+        "$APP_DIR/cdt_bot.py" \
+        "$APP_DIR/aliyun_rpc.py" \
+        "$APP_DIR/ddns.py" \
+        "$APP_DIR/notify_templates.py" "$APP_DIR/cdt_menu.py" \
         "$APP_DIR/web_panel.py"
     sh -n "$APP_DIR/control.sh"
     sh -n "$APP_DIR/uninstall.sh"

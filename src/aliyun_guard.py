@@ -29,6 +29,11 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
+import aliyun_rpc
+import cdt_engine
+import cdt_panel
+import ddns
+import notify_templates
 
 try:
     import fcntl
@@ -108,6 +113,11 @@ DEFAULT_CONFIG = {
     },
     "s3_backup": dict(s3_backup.DEFAULT_CONFIG),
     "users": [],
+    "accounts": [],
+    "groups": [],
+    "domains": [],
+    "cdt": dict(cdt_engine.DEFAULT_CDT_CONFIG),
+    "cdt_last_planned_at": "",
 }
 
 DEFAULT_BILLING = {
@@ -496,6 +506,61 @@ def validate_config(config):
                 normalize_stop_mode(user["stop_mode"])
             except GuardError as exc:
                 raise GuardError("第 {} 个实例的停机模式无效: {}".format(index, exc))
+    validate_cdt_config(config)
+
+
+def validate_cdt_config(config):
+    """Validate the account/group/domain blocks used by CDT scheduling."""
+    for field, label in (
+        ("accounts", "账号"),
+        ("groups", "分组"),
+        ("domains", "域名"),
+    ):
+        value = config.get(field, [])
+        if value is None:
+            config[field] = []
+            continue
+        if not isinstance(value, list):
+            raise GuardError("{} 必须是数组".format(field))
+    accounts = config.get("accounts") or []
+    seen = set()
+    for index, account in enumerate(accounts, 1):
+        if not isinstance(account, dict):
+            raise GuardError("第 {} 个账号不是对象".format(index))
+        for field in ("name", "access_key_id", "access_key_secret", "region", "instance_id"):
+            if not str(account.get(field, "")).strip():
+                raise GuardError("第 {} 个账号缺少 {}".format(index, field))
+        identity = (
+            str(account["access_key_id"]).strip(),
+            str(account["region"]).strip(),
+            str(account["instance_id"]).strip(),
+        )
+        if identity in seen:
+            raise GuardError("第 {} 个账号重复配置".format(index))
+        seen.add(identity)
+        try:
+            quota = float(account.get("quota_gb", 200) or 200)
+        except (TypeError, ValueError):
+            raise GuardError("第 {} 个账号的 quota_gb 无效".format(index))
+        if quota <= 0:
+            raise GuardError("第 {} 个账号的 quota_gb 必须大于 0".format(index))
+        if "ddns_enabled" in account and not isinstance(account["ddns_enabled"], bool):
+            raise GuardError("第 {} 个账号的 ddns_enabled 必须是布尔值".format(index))
+        groups = account.get("group_ids") or []
+        if not isinstance(groups, list):
+            raise GuardError("第 {} 个账号的 group_ids 必须是数组".format(index))
+        on_time = str(account.get("daily_on_time") or "")
+        off_time = str(account.get("daily_off_time") or "")
+        for value, label in ((on_time, "开机时间"), (off_time, "关机时间")):
+            if value:
+                try:
+                    normalize_schedule_time(value, label)
+                except GuardError as exc:
+                    raise GuardError("第 {} 个账号的{}".format(index, exc))
+    try:
+        cdt_engine.validate_cdt_config(config)
+    except cdt_engine.CdtEngineError as exc:
+        raise GuardError(str(exc))
 
 
 def validate_telegram_config(telegram):
@@ -2583,7 +2648,210 @@ def run_cycle(dry_run=False, no_notify=False, started_at=None):
             "cycle_error" if error_count else "cycle_ok",
             "{} 个错误".format(error_count) if error_count else "检测完成",
         )
+    # ``no_notify`` only suppresses outbound messages; the scheduling round
+    # must still run, otherwise a Bot ``/check`` or ``run --no-notify`` would
+    # silently skip every DNS/switch decision. The cycle lock is already held
+    # here, so call the panel layer directly instead of re-entering the lock.
+    try:
+        run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=not no_notify,
+            force=True,
+        )
+    except Exception as exc:
+        LOGGER.error(
+            "CDT 流量调度本轮失败: %s",
+            compact_error(exc, secrets=telegram_secrets(config.get("telegram", {}))),
+        )
     return 1 if error_count else 0
+
+
+def cdt_configured(config):
+    try:
+        return bool(cdt_engine.cdt_config(config).get("enabled"))
+    except Exception:
+        return False
+
+
+def cdt_event_notifier(config):
+    """Build the ``notify(event, title, body)`` callback used by the engine."""
+    telegram = config.get("telegram", {})
+    cdt = cdt_engine.cdt_config(config)
+    enabled_events = {
+        "threshold_alarm": bool(cdt.get("notify_threshold_alarm", True)),
+        "group_change": bool(cdt.get("notify_group_change", True)),
+        "eip_replace": bool(cdt.get("notify_eip_replace", True)),
+    }
+
+    def notify(event, title, body):
+        if not enabled_events.get(event, True):
+            return
+        text = notify_templates.event_message(event, title, body)
+        try:
+            send_telegram_message(telegram, text)
+        except Exception as exc:
+            LOGGER.warning(
+                "CDT 事件通知发送失败（%s）: %s",
+                event,
+                compact_error(exc, secrets=telegram_secrets(telegram)),
+            )
+
+    return notify
+
+
+def cdt_interval_due(config, state, now=None, force=False):
+    """Respect ``check_interval_minutes`` for the scheduling round.
+
+    The scheduler ticks on the instance interval (often 60s), while the flow
+    layer may only want to re-read accounts every N minutes. Manual runs pass
+    ``force=True``.
+    """
+    if force:
+        return True
+    cdt = cdt_engine.cdt_config(config)
+    minutes = max(1, int(cdt.get("check_interval_minutes") or 5))
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    last = str(cdt_state.get("last_refresh_at") or "")
+    if not last:
+        return True
+    try:
+        previous = dt.datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return True
+    now = now or dt.datetime.now().astimezone()
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=now.tzinfo)
+    return (now - previous).total_seconds() >= minutes * 60
+
+
+def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Refresh accounts, reconcile groups, execute actions, sync DDNS.
+
+    This is the single place that takes the cycle lock for flow scheduling, so
+    callers (web, bot, CLI) must not wrap it again.
+    """
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    with cycle_lock() as locked:
+        if not locked:
+            LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
+            return None
+        return run_cdt_round_locked(
+            config,
+            started_at=started_at,
+            dry_run=dry_run,
+            notify_events=notify_events,
+            force=force,
+        )
+
+
+def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
+    """Scheduling body; the caller must already hold the cycle lock."""
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("enabled"):
+        return None
+    state = load_state()
+    now = started_at or dt.datetime.now().astimezone()
+    if not cdt_interval_due(config, state, now, force=force):
+        return None
+    notify = cdt_event_notifier(config) if notify_events else None
+    result = cdt_panel.run_round(config, state, now=now, notify=notify, dry_run=dry_run)
+    if not dry_run:
+        with config_lock():
+            current = load_config()
+            current["accounts"] = config.get("accounts", current.get("accounts", []))
+            current["groups"] = config.get("groups", current.get("groups", []))
+            current["domains"] = config.get("domains", current.get("domains", []))
+            current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+            atomic_write_json(CONFIG_FILE, current, mode=0o600)
+        save_state(state)
+    if result and result.get("summary"):
+        LOGGER.info("CDT 调度%s: %s", "演练" if dry_run else "", result["summary"])
+    if result and result.get("execution") and (dry_run or notify_events):
+        if dry_run:
+            planned = (result.get("plan") or {}).get("actions") or []
+            if planned:
+                LOGGER.info("CDT 演练计划 %s 条动作", len(planned))
+        failed = result["execution"].get("failed") or []
+        if failed:
+            LOGGER.warning("CDT 调度有 %s 个动作失败", len(failed))
+    if not dry_run:
+        send_daily_report_if_due(config, now)
+    return result
+
+
+def send_daily_report_if_due(config=None, now=None):
+    config = config or load_config()
+    cdt = cdt_engine.cdt_config(config)
+    if not cdt.get("daily_report_enabled", True):
+        return None
+    telegram = config.get("telegram", {})
+    # Without a token/chat id every round would log the same failure; let the
+    # operator see it once per day instead of once per cycle.
+    if not str(telegram.get("bot_token") or "").strip() or not str(
+        telegram.get("chat_id") or ""
+    ).strip():
+        return None
+    now = now or dt.datetime.now().astimezone()
+    today = now.strftime("%Y-%m-%d")
+    state = load_state()
+    cdt_state = state.get("cdt") if isinstance(state.get("cdt"), dict) else {}
+    if cdt_state.get("daily_report_date") == today:
+        return None
+    hour, minute = cdt_engine.parse_hhmm(cdt.get("daily_report_time") or "00:00")
+    if now.hour * 60 + now.minute < hour * 60 + minute:
+        return None
+    try:
+        chunks = cdt_panel.daily_report_chunks(config, now=now, state=state)
+    except Exception as exc:
+        LOGGER.error("CDT 日报生成失败: %s", compact_error(exc))
+        return None
+    if not chunks:
+        return None
+    for chunk in chunks:
+        try:
+            send_telegram_message(telegram, chunk["text"])
+        except Exception as exc:
+            LOGGER.warning("CDT 日报发送失败: %s", compact_error(exc))
+            return None
+    cdt_state["daily_report_date"] = today
+    state["cdt"] = cdt_state
+    save_state(state)
+    return len(chunks)
+
+
+def replace_instance_eip(config, account_id, dry_run=False):
+    """Swap one instance EIP and persist the new IP. Used by web/Bot/CLI."""
+    config = config or load_config()
+    accounts = cdt_panel.configured_accounts(config)
+    target = None
+    for account in accounts:
+        if str(account.get("id")) == str(account_id) or str(
+            account.get("instance_id")
+        ) == str(account_id):
+            target = account
+            break
+    if target is None:
+        raise cdt_panel.CdtPanelError("实例不存在: {}".format(account_id))
+    if dry_run:
+        current = cdt_panel.client_for(target).describe_eip_for_instance(
+            str(target.get("instance_id") or "")
+        )
+        return {"dry_run": True, "instance": target.get("name"), "current_eip": current}
+    result = cdt_panel.replace_eip(target, config, notify=cdt_event_notifier(config))
+    with config_lock():
+        current = load_config()
+        for entry in current.get("accounts") or []:
+            if str(entry.get("id")) == str(target.get("id")):
+                entry["public_ip"] = result["new_ip"]
+        current["domains"] = config.get("domains", current.get("domains", []))
+        atomic_write_json(CONFIG_FILE, current, mode=0o600)
+    return result
 
 
 def refresh_billing_cache(started_at=None):

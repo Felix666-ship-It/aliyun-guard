@@ -2,12 +2,12 @@
 
 ![Linux](https://img.shields.io/badge/OS-Linux-1793d1?logo=linux&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776ab?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.6.25-2ea44f)
+![Version](https://img.shields.io/badge/version-v1.7.0-2ea44f)
 ![Alibaba Cloud](https://img.shields.io/badge/Alibaba%20Cloud-China%20%26%20International-ff6a00)
 ![Init](https://img.shields.io/badge/Init-systemd%20%7C%20OpenRC%20%7C%20cron-4c566a)
 ![Telegram](https://img.shields.io/badge/Telegram-Notify%20%26%20Control-26a5e4?logo=telegram&logoColor=white)
 
-Aliyun Guard 是一个面向阿里云 ECS 的网页、终端与 Telegram 守护工具。它定时查询账号当月 CDT 公网流量、ECS 状态和当前实例税前账单，在计划运行时段且流量安全时确保实例运行，达到阈值或进入计划关机时段后自动关机，并在每轮检测结束后发送 Telegram 汇总。
+Aliyun Guard 是一个面向阿里云 ECS 的网页、终端与 Telegram 守护工具，在按实例保活之外还提供一套多账号流量调度层：把多台按流量计费的实例编成 IP 池，按分组规则把域名自动指向当前最划算的一台，并通过 Cloudflare DDNS 落地。它定时查询账号当月 CDT 公网流量、ECS 状态和当前实例税前账单，在计划运行时段且流量安全时确保实例运行，达到阈值或进入计划关机时段后自动关机，并在每轮检测结束后发送 Telegram 汇总。
 
 本项目参考了 [10000ge10000/aliyun_monitor](https://github.com/10000ge10000/aliyun_monitor) 的核心思路，并借鉴 [wang4386/CDT-Monitor](https://github.com/wang4386/CDT-Monitor) 的按实例每日开关机面板设计。项目针对实际部署中遇到的安装兼容、通知缺失、账单 Endpoint 混用、错误来源不清晰和更新困难等问题进行了独立重写。
 
@@ -16,6 +16,7 @@ Aliyun Guard 是一个面向阿里云 ECS 的网页、终端与 Telegram 守护�
 - [核心能力](#核心能力)
 - [系统架构](#系统架构)
 - [保活逻辑](#保活逻辑)
+- [流量调度（分组 / DDNS / 换 EIP）](#流量调度分组--ddns--换-eip)
 - [终端管理面板](#终端管理面板)
 - [网页控制面板](#网页控制面板)
 - [配置与权限](#配置与权限)
@@ -33,6 +34,7 @@ Aliyun Guard 将能力分成四组，便于按需启用：
 - **管理入口**：响应式网页控制台、交互式终端面板、演练检测、手动开关机、日志、服务管理与 GitHub 更新。
 - **通知网络**：Telegram 每轮汇总、事件/错误通知模式、直连与 SOCKS5/HTTP/HTTPS/API 反代、多协议节点、订阅刷新、管理员 Bot 单消息控制与危险操作确认。
 - **备份运维**：AES-256-GCM 加密备份、恢复预览、程序快照回滚、AWS S3/R2/MinIO 异地备份、watchdog 失联自愈、并发保护与凭据脱敏。
+- **流量调度**：多账号 IP 池、分组隔离、定时/负载均衡/动态三种切换模式、阈值踢出与 2% 恢复回滞、Cloudflare DDNS、一键更换 EIP（自动回滚）、每日报告。
 
 项目支持中国站与国际站 BSS 账单、systemd/OpenRC/cron 调度和 Docker Compose 部署；配置文件权限固定为 `600`，网页 API 不回传敏感凭据。
 
@@ -152,6 +154,84 @@ flowchart TD
     Z --> M
 ```
 
+## 流量调度（分组 / DDNS / 换 EIP）
+
+这一层解决的问题是：多台按流量计费（CDT）的实例共享同一份月度额度，域名只该指向当前最划算的那一台。它与上面的按实例保活互不干扰，可以只启用其中一层。
+
+### 数据模型
+
+| 概念 | 说明 |
+|---|---|
+| 账号实例（accounts） | 一台 ECS 加一组 AccessKey。同一 AccessKey 下多台实例读取同一份 CDT 流量 |
+| 分组（groups） | 1 个分组 = 1 个 IP 池 + 最多 1 个域名；分组可单独设置切换模式与阈值，留空则跟随全局 |
+| 域名（domains） | Cloudflare Zone 下的一条记录；按优先级参与分配，记录当前指向的实例与 IP |
+| 调度状态（state.cdt） | 已踢出实例、每组固定切换已执行日期、间隔锚点、上次日报日期 |
+
+### 分配与踢出规则
+
+- 可分配：参与 DDNS、流量已知、使用率低于保护阈值、状态为 Running/Stopped/Starting/Pending、并且在每日开机窗口内。
+- 排序：使用率升序；使用率未知排在最后；同率按优先级、再按实例 ID。
+- 踢出：使用率首次 ≥ 保护阈值即踢出；已踢出的实例只有回落到「阈值 − 2%」以下才恢复，避免在阈值边界反复横跳。
+- 池空：整组没有可分配实例时，域名切到 `fallback_address`，并推送一次「备用地址已启用」。
+- 分组暂停：域名指向 `0.0.0.0`，组内实例不再参与分配。
+
+### 三种切换模式
+
+| 模式 | 触发条件 | 行为 |
+|---|---|---|
+| `time` 定时轮巡 | `time_switch_mode` 为 `interval` 时按间隔到点；为 `fixed_time`/`auto` 时每天固定时刻执行一次 | 不看差值，到点就把域名切到池内用量最低的一台 |
+| `load_balance` 负载均衡 | 当前实例与目标实例的用量差 ≥ `switch_diff_pct`（或 `switch_diff_gb`） | 差值达标才切换；目标已停机且差值逼近阈值（1% / 1 GB）时提前开机 |
+| `dynamic` 动态 | 每 `dynamic_interval_minutes`（最少 30）分钟 | 定时切到剩余流量最多的一台 |
+| `both` | 全局模式，同时启用定时与差值判断 | 分组不能设 `both`，只能 time/load_balance/dynamic |
+
+### 执行顺序
+
+一轮调度的动作严格按 `start → dns → stop` 执行：先拉起待切换的实例，再改 DNS，最后才停掉被替换的旧实例。单个动作失败只记入失败列表，不中断整轮。
+
+超阈值时按 `exclusion_action` 决定后续：`none`（默认）只踢出、不停机，用量回落后自动恢复；`stop` 普通停机；`stop_charging` 节省停机。切换发生后旧实例按 `idle_action` 决定是否停机。
+
+### Cloudflare DDNS
+
+- 只用 API Token（Bearer），Zone 名留空时自动从域名推导（`a.example.com` → `example.com`）。
+- 先按缓存里的 Zone ID / Record ID 精确读取；缓存失效时回落到 `name + type` 查询。
+- IP 未变化时不发送任何写请求；写后回读校验，内容不一致记为失败。
+- 同名同类型存在多条记录时不自动改写，返回 `conflict` 交由人工整理。
+
+### 一键更换 EIP
+
+只支持 ECS（`i-` 开头），轻量服务器没有 EIP。流程与失败回滚：
+
+1. 申请新 EIP（带宽按 5000 → 2000 → 1000 → 200 依次降级，只在 `SaleValidate` 时降档）
+2. 解绑旧 EIP 并轮询确认解绑生效
+3. 绑定新 EIP
+4. 带宽与旧 EIP 保持一致
+5. 刷新实例公网 IP，校验确实变成新 IP
+6. 把当前指向该实例的域名切到新 IP，并回读确认
+7. 旧 EIP 移出共享带宽包、新 EIP 加入同一个包（DNS 已切走后，失败只告警）
+8. 释放旧 EIP（失败只告警）
+
+第 2 – 6 步任一失败都会回滚：解绑并释放新 EIP，旧 EIP 若已解绑则重新绑回，通知里写明当前实际状态。
+
+### 每日报告
+
+报告标题为 `[站点名每日报告]`，每个账号一块，含名称、状态、掩码 IP（`A.B.*.*`）、流量与占比、账单、余额、评价。单条消息最多 5 个账号、4000 字符，超出拆分为「（第 x/y 部分）」。发送时间由 `daily_report_time` 控制，同一天只发一次；未配置 Bot Token / Chat ID 时跳过，避免每轮重复告警。
+
+### 使用位置
+
+- 网页：左侧导航「流量调度」，包含调度规则、账号实例、分组、域名四块，支持演练调度、立即调度、刷新数据、同步 DNS、发送日报、换 EIP。
+- 终端：`aliyun-guard` 第 22 项。
+- Telegram：`/cdt` 总览、`/domains` 域名、`/groups` 分组、`/eip` 换 EIP，主菜单有对应按钮。
+
+### 所需权限
+
+同一 AccessKey 需要：
+
+- `ecs:DescribeInstances`、`ecs:StartInstance`、`ecs:StopInstance`
+- `cdt:ListCdtInternetTraffic`
+- `vpc:DescribeEipAddresses`、`vpc:AllocateEipAddress`、`vpc:AssociateEipAddress`、`vpc:UnassociateEipAddress`、`vpc:ModifyEipAddressAttribute`、`vpc:ReleaseEipAddress`（只在换 EIP 时需要）
+- `bss:DescribeInstanceBill` 或 `bss:QueryBillOverview`、`bss:QueryAccountBalance`（可选，用于账单列）
+- Cloudflare API Token 需要目标 Zone 的 `DNS:Edit`
+
 ## 终端管理面板
 
 安装完成后不会自动打开配置或管理界面。请返回命令行，手动输入完整命令 `aliyun-guard`，或输入快捷命令 `ag`。首次打开会先进入配置向导，配置成功后再显示管理面板：
@@ -184,9 +264,10 @@ flowchart TD
 19) 退出
 20) AWS S3 自动备份
 21) 重置网页登录密码
+22) CDT 流量调度（分组 / DDNS / EIP）
 ```
 
-面板标题始终显示当前版本号，例如 `阿里云保活与通知 v1.6.25 - 管理面板`。发现更新时，标题下方和第 16 项会显示黄色的新版本提示；启动检查超时或 GitHub 暂时不可用不会阻塞其他管理操作，也不会自动安装更新。设置 `NO_COLOR=1` 或将输出重定向到文件时，提示会自动退回纯文本。
+面板标题始终显示当前版本号，例如 `阿里云保活与通知 v1.7.0 - 管理面板`。发现更新时，标题下方和第 16 项会显示黄色的新版本提示；启动检查超时或 GitHub 暂时不可用不会阻塞其他管理操作，也不会自动安装更新。设置 `NO_COLOR=1` 或将输出重定向到文件时，提示会自动退回纯文本。
 
 ## Telegram Bot 控制
 
@@ -201,6 +282,10 @@ Bot 控制默认开启，仅接受授权管理员与机器人的私聊。未单�
 | `/poweron <序号或实例ID>` | 请求单机开机 |
 | `/poweroff <序号或实例ID>` | 请求单机关机 |
 | `/schedule [序号或实例ID]` | 查看和管理实例的每日开关机计划 |
+| `/cdt` | CDT 流量调度总览：模式、额度、池内实例、分组 |
+| `/domains` | 域名与 Cloudflare DDNS 状态 |
+| `/groups` | 分组与切换模式 |
+| `/eip` | 选择实例更换 EIP |
 
 发送 `/start` 后会创建一条控制面板消息。点击状态、实例、检测、开关机或定时计划时，Bot 会编辑这条原消息的文字和按钮，不再为每次点击发送新消息；各页面均提供刷新、返回实例列表或返回主菜单按钮。手动输入新的命令时会创建新的 Bot 回复，之后该回复继续作为当前单消息面板。
 
@@ -227,8 +312,9 @@ Bot 使用 Telegram `getUpdates` 长轮询，同一个 Token 不应再由其他�
   <img src="docs/images/web-dashboard-mobile.png" width="375" alt="Aliyun Guard 网页控制面板移动视图" />
 </div>
 
-网页面板包含五个独立视图：
+网页面板包含六个独立视图：
 
+- **流量调度**：调度规则与 Cloudflare Token、账号实例、分组、域名；支持演练/立即调度、刷新数据、同步 DNS、发送日报、换 EIP。
 - **实例**：查看 CDT 趋势、ECS、BSS 账单、每日计划和下一动作；每张实例卡右上角都有独立单机设置入口，集中执行开关机、计划、暂停恢复、编辑、校验、查看独立日志和删除。
 - **Telegram**：修改 Bot Token、Chat ID、Bot 控制开关和管理员名单；测试当前通知；配置直连、SOCKS5、HTTP/HTTPS、节点链接或 API 反代；添加、测试、选用和删除多个节点。
 - **日志**：在系统总日志与各实例独立日志之间切换，可直接启用或停用所选实例日志。
@@ -731,7 +817,7 @@ Docker 部署继续由 Compose 的 `restart: unless-stopped` 负责进程退出�
 
 ## 从 GitHub 更新
 
-例如当前发布版本为 `v1.6.25`。若网页更新失败，先在服务器终端执行 `sudo /opt/aliyun-guard/control.sh update` 查看具体错误；Docker 部署请在 Compose 目录执行 `docker compose up -d --build`。
+例如当前发布版本为 `v1.7.0`。若网页更新失败，先在服务器终端执行 `sudo /opt/aliyun-guard/control.sh update` 查看具体错误；Docker 部署请在 Compose 目录执行 `docker compose up -d --build`。
 
 ```sh
 aliyun-guard update
@@ -893,6 +979,22 @@ aliyun-guard uninstall
 卸载器会提示 `确认卸载？输入 Y/N :`；输入 `Y` 执行，输入 `N` 取消。确认后还会询问是否先把 `config.json` 备份到 `/root`，随后移除服务、cron 任务、命令链接和 `/opt/aliyun-guard`。
 
 ## 开发与验证
+
+调度层与云端交互分离：`cdt_engine.py` 只有纯决策逻辑（分配、踢出、模式判定、执行排序），`aliyun_rpc.py` 与 `ddns.py` 负责真实请求，`cdt_panel.py` 用注入的客户端把两者串起来，因此分配与切换规则可以在不调用阿里云的情况下完整测试。新增模块与对应测试：
+
+```text
+src/cdt_engine.py       决策：分配、阈值踢出、三种模式、执行排序    tests/test_cdt_engine.py
+src/aliyun_rpc.py       ECS / CDT / VPC-EIP / BSS 签名与调用        tests/test_cdt_cloud.py
+src/ddns.py             Cloudflare Zone / Record 同步               tests/test_cdt_cloud.py
+src/cdt_panel.py        刷新、对账、执行、DDNS、换 EIP 与回滚       tests/test_cdt_panel.py
+src/cdt_actions.py      网页/Bot/终端共用的管理操作                 tests/test_cdt_panel.py
+src/cdt_bot.py          Telegram 视图与回调                         tests/test_cdt_panel.py
+src/notify_templates.py 日报与事件模板                              tests/test_cdt_engine.py
+```
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
 
 源码结构：
 
