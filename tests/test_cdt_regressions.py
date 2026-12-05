@@ -684,8 +684,136 @@ class UiMemoryTests(unittest.TestCase):
         self.assertIn('setItem("ag-ui", "cdt")', self.js)
 
     def test_both_pages_have_cross_links(self):
+        # Forward: a link from the console to the replica.
         self.assertIn('href="/cdt-panel"', self.html)
-        self.assertIn('href="/"', (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8"))
+        # Back: a button (it must clear the ag-ui memory before navigating).
+        cdt_html = (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8")
+        self.assertIn('id="backToConsoleBtn"', cdt_html)
+
+
+class TwoWaySyncTests(unittest.TestCase):
+    """Saving in either panel must be visible in the other."""
+
+    def _seed(self):
+        config = base_config(accounts=[make_account("a", quota_gb=180)])
+        config["users"] = [{
+            "name": "A", "ak": "ak-a", "sk": "sk-a", "region": "cn-hongkong",
+            "instance_id": "i-a", "traffic_limit_gb": 180,
+        }]
+        return config
+
+    def _billing(self):
+        return {"enabled": False, "site": "china",
+                "endpoint": "business.aliyuncs.com", "region": "cn-hangzhou",
+                "currency_code": "CNY", "currency_symbol": "¥"}
+
+    def _save_classic(self, limit, actions=True):
+        with mock.patch.object(guard, "validate_user_connection",
+                               return_value={"ok": True}):
+            web_actions.save_instance(guard, {
+                "name": "A", "ak": "ak-a", "sk": "sk-a", "region": "cn-hongkong",
+                "instance_id": "i-a", "traffic_limit_gb": limit,
+                "actions_enabled": actions, "billing": self._billing(),
+                "schedule": {"enabled": False, "start_time": "08:00", "stop_time": "23:00"},
+            }, index=0)
+
+    def test_classic_edit_reaches_accounts(self):
+        """Editing the threshold in the classic console used to be reverted on
+        the next load, because accounts still held the old quota."""
+        with ConfigSandbox(self._seed()):
+            self._save_classic(300)
+            loaded = guard.load_config()
+        self.assertEqual(loaded["users"][0]["traffic_limit_gb"], 300)
+        self.assertEqual(loaded["accounts"][0]["quota_gb"], 300)
+
+    def test_account_edit_reaches_users(self):
+        with ConfigSandbox(self._seed()):
+            cdt_actions.save_account(guard, {
+                "name": "A", "region": "cn-hongkong", "instance_id": "i-a",
+                "access_key_id": "ak-a", "access_key_secret": "sk-a", "quota_gb": 250,
+                "daily_on_time": "08:00", "daily_off_time": "23:00",
+            }, index=0)
+            loaded = guard.load_config()
+        self.assertEqual(loaded["accounts"][0]["quota_gb"], 250)
+        self.assertEqual(loaded["users"][0]["traffic_limit_gb"], 250)
+
+    def test_classic_switches_survive(self):
+        with ConfigSandbox(self._seed()):
+            self._save_classic(180, actions=False)
+            loaded = guard.load_config()
+        self.assertFalse(loaded["users"][0]["actions_enabled"])
+
+    def test_repeated_edits_do_not_drift(self):
+        with ConfigSandbox(self._seed()):
+            for limit in (190, 191, 192):
+                self._save_classic(limit)
+                loaded = guard.load_config()
+                self.assertEqual(loaded["accounts"][0]["quota_gb"], limit)
+
+    def test_sync_source_argument(self):
+        config = {"users": [{"instance_id": "i-1", "name": "U", "ak": "u", "sk": "u",
+                             "region": "r", "traffic_limit_gb": 300}],
+                  "accounts": [{"instance_id": "i-1", "name": "A", "access_key_id": "a",
+                                "access_key_secret": "a", "region": "r", "quota_gb": 180}]}
+        guard.sync_account_views(config, source="users")
+        self.assertEqual(config["accounts"][0]["quota_gb"], 300)
+        config2 = {"users": [{"instance_id": "i-1", "name": "U", "ak": "u", "sk": "u",
+                              "region": "r", "traffic_limit_gb": 300}],
+                   "accounts": [{"instance_id": "i-1", "name": "A", "access_key_id": "a",
+                                 "access_key_secret": "a", "region": "r", "quota_gb": 180}]}
+        guard.sync_account_views(config2, source="accounts")
+        self.assertEqual(config2["users"][0]["traffic_limit_gb"], 180)
+
+
+class UiSwitchBackTests(unittest.TestCase):
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+        self.cdt_html = (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "src" / "web_panel_cdt.js").read_text(encoding="utf-8")
+
+    def test_back_button_clears_memory_before_navigating(self):
+        """The replica's back button kept its "cdt" memory, so the console's
+        boot redirect sent the user straight back — no way to leave."""
+        idx_set = self.js.index('setItem("ag-ui", "console")')
+        idx_nav = self.js.index('location.assign("/")')
+        self.assertLess(idx_set, idx_nav)
+
+    def test_replica_exposes_update_and_logs(self):
+        self.assertIn('id="updateCheckBtn"', self.cdt_html)
+        self.assertIn('id="backToConsoleBtn"', self.cdt_html)
+        self.assertIn('["logs", "运行日志"]', self.js)
+
+    def test_logs_tab_has_its_own_body(self):
+        self.assertIn('state.tab === "logs"', self.js)
+        self.assertIn("function loadLogs()", self.js)
+
+
+class ChartHoverTests(unittest.TestCase):
+    """Hover targets and the tooltip must line up with the drawn points."""
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+
+    def test_hit_areas_are_columns_not_circles(self):
+        # The SVG stretches horizontally, so a circle renders as an ellipse and
+        # misses the visible point; full-height rect columns fix that.
+        self.assertIn("chart-hit", self.html)
+        self.assertIn('<rect class="chart-hit"', self.html)
+        self.assertNotIn('<circle class="chart-hit"', self.html)
+
+    def test_tooltip_escapes_card_clipping(self):
+        # Cards lift on hover (transform), which becomes the containing block
+        # for position:fixed — the tooltip must be moved to <body>.
+        self.assertIn("document.body.appendChild(tooltip)", self.html)
+
+    def test_tooltip_text_contrast_is_pinned(self):
+        # Reparenting to <body> made the light theme's dark --ink leak onto the
+        # dark tooltip panel.
+        self.assertIn(".chart-tooltip, [data-theme=\"light\"] .chart-tooltip { color: #dbe7f5; }", self.html)
+
+    def test_arrow_follows_the_sample(self):
+        self.assertIn('--tip-arrow', self.html)
+        self.assertNotIn('setProperty("--tip-arrow", "50%")', self.html)
 
 
 if __name__ == "__main__":

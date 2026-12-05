@@ -125,6 +125,9 @@ def _number(data, name, current, minimum):
 
 def _save_config(guard, config):
     try:
+        # users was just edited here: mirror it into accounts so the
+        # scheduling panel shows the same instances and thresholds.
+        guard.sync_account_views(config, source="users")
         guard.validate_config(config)
         config["telegram"]["node_urls"] = guard.telegram_node_urls(
             config.get("telegram", {})

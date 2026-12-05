@@ -108,6 +108,9 @@ def _hhmm(data, name, current, label):
 
 def _save(guard, config):
     try:
+        # accounts was just edited here: mirror it into users so the classic
+        # console, the daemon cycle and the bot see the same instances.
+        guard.sync_account_views(config, source="accounts")
         guard.validate_config(config)
         guard.atomic_write_json(guard.CONFIG_FILE, config, mode=0o600)
     except CdtActionError:

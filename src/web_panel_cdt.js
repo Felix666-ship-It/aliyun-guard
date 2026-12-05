@@ -12,6 +12,7 @@
     ["accounts", "实例管理"],
     ["groups", "分组管理"],
     ["domains", "域名管理"],
+    ["logs", "运行日志"],
     ["config", "设置"],
   ];
   var SUB_TABS = [
@@ -761,6 +762,10 @@
     else if (state.tab === "accounts") body.innerHTML = accountsBody();
     else if (state.tab === "groups") body.innerHTML = groupsBody();
     else if (state.tab === "domains") body.innerHTML = domainsBody();
+    else if (state.tab === "logs") {
+      body.innerHTML = logsSubBody();
+      loadLogs();
+    }
     else body.innerHTML = configBody();
     bindBody();
   }
@@ -1160,6 +1165,19 @@
     }
   }
 
+  function loadLogs() {
+    var box = $("logView");
+    if (!box) return;
+    api("/api/logs?limit=300")
+      .then(function (r) {
+        var lines = r.lines || [];
+        box.textContent = lines.length ? lines.join(String.fromCharCode(10)) : "暂无日志";
+      })
+      .catch(function (e) {
+        box.textContent = "读取日志失败：" + e.message;
+      });
+  }
+
   function collectSettings() {
     var body = {};
     document.querySelectorAll("[data-setting]").forEach(function (el) {
@@ -1252,6 +1270,32 @@
 
   $("logoutBtn").addEventListener("click", function () {
     api("/api/logout", { method: "POST", body: {} }).catch(function () {}).then(showAuth);
+  });
+
+  // Switching back must clear the remembered choice first, otherwise the
+  // classic console's boot redirect sends us straight back here.
+  $("backToConsoleBtn").addEventListener("click", function () {
+    try { localStorage.setItem("ag-ui", "console"); } catch (_) {}
+    window.location.assign("/");
+  });
+
+  $("updateCheckBtn").addEventListener("click", function () {
+    var button = $("updateCheckBtn");
+    button.disabled = true;
+    api("/api/update")
+      .then(function (data) {
+        var current = data.current_version || "";
+        if (!data.available) {
+          toast("当前已是 v" + current + "，没有新版本");
+          return;
+        }
+        var latest = data.latest_version || "未知";
+        api("/api/update/install", { method: "POST", body: { target_version: latest } })
+          .then(function () { toast("已开始更新到 v" + latest + "，服务会自动重启"); })
+          .catch(function (err) { toast("更新失败：" + err.message, true); });
+      })
+      .catch(function (err) { toast("检查更新失败：" + err.message, true); })
+      .then(function () { button.disabled = false; });
   });
 
   /* ---------- boot ---------- */

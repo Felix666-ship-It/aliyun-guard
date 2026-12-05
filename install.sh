@@ -6494,6 +6494,9 @@ def _hhmm(data, name, current, label):
 
 def _save(guard, config):
     try:
+        # accounts was just edited here: mirror it into users so the classic
+        # console, the daemon cycle and the bot see the same instances.
+        guard.sync_account_views(config, source="accounts")
         guard.validate_config(config)
         guard.atomic_write_json(guard.CONFIG_FILE, config, mode=0o600)
     except CdtActionError:
@@ -9216,6 +9219,9 @@ def _number(data, name, current, minimum):
 
 def _save_config(guard, config):
     try:
+        # users was just edited here: mirror it into accounts so the
+        # scheduling panel shows the same instances and thresholds.
+        guard.sync_account_views(config, source="users")
         guard.validate_config(config)
         config["telegram"]["node_urls"] = guard.telegram_node_urls(
             config.get("telegram", {})
@@ -10806,7 +10812,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -13132,6 +13138,8 @@ __AG_WEB_PY_EOF__
       min-width: 0;
       display: flex;
       flex-direction: column;
+      position: relative;
+      z-index: 1;
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: var(--radius-l);
@@ -13247,6 +13255,8 @@ __AG_WEB_PY_EOF__
     @keyframes chartPulse { 0% { stroke-width: 3; opacity: 1; } 70% { stroke-width: 10; opacity: .18; } 100% { stroke-width: 3; opacity: 1; } }
     .chart-focus { fill: none; stroke: var(--chart); stroke-width: 6; stroke-linecap: round; vector-effect: non-scaling-stroke; opacity: 0; pointer-events: none; transition: opacity .12s ease; }
     .chart-hit { fill: transparent; stroke: transparent; cursor: crosshair; outline: none; }
+    .chart-hit:hover, .chart-hit:focus { fill: color-mix(in srgb, var(--chart) 8%, transparent); }
+    .chart-hit:focus-visible { fill: color-mix(in srgb, var(--chart) 12%, transparent); }
     .chart-hit:hover + .chart-focus, .chart-hit:focus + .chart-focus { opacity: 1; }
     .chart-empty {
       position: absolute;
@@ -13258,12 +13268,14 @@ __AG_WEB_PY_EOF__
       pointer-events: none;
     }
     .chart-tooltip {
+      /* Fixed so it escapes the card's overflow clipping and every sibling
+         stacking context. JS sets left/top in viewport coordinates. */
       position: fixed;
-      z-index: 120;
+      z-index: 320;
       left: 0;
       top: 0;
-      transform: translate(-50%, calc(-100% - 14px));
-      width: min(290px, calc(100% - 8px));
+      transform: translate(-50%, calc(-100% - 10px));
+      width: min(290px, calc(100vw - 24px));
       padding: 11px 13px;
       color: var(--ink-soft);
       background: var(--tip-bg);
@@ -13274,7 +13286,9 @@ __AG_WEB_PY_EOF__
       font-size: 11.5px;
       line-height: 1.5;
     }
-    [data-theme="light"] .chart-tooltip { color: #dbe7f5; }
+    /* The tooltip is reparented to <body> and always sits on the dark --tip-bg
+       panel, so its text colours are fixed rather than theme-driven. */
+    .chart-tooltip, [data-theme="light"] .chart-tooltip { color: #dbe7f5; }
     .chart-tooltip::after {
       content: "";
       position: absolute;
@@ -13287,9 +13301,9 @@ __AG_WEB_PY_EOF__
       border-bottom: 1px solid var(--line-strong);
       transform: translateX(-50%) rotate(45deg);
     }
-    .tooltip-title { font-size: 12px; font-weight: 750; margin-bottom: 6px; color: var(--ink); }
+    .tooltip-title { font-size: 12px; font-weight: 750; margin-bottom: 6px; color: #ffffff; }
     .tooltip-row { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 8px; }
-    .tooltip-row span { color: var(--muted); }
+    .tooltip-row span { color: #93a7c4; }
     .tooltip-row strong { font-weight: 600; overflow-wrap: anywhere; }
 
     .next-line { margin-top: 10px; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
@@ -14399,7 +14413,20 @@ __AG_WEB_PY_EOF__
       });
       const polyline = coords.map(point => `${point.x},${point.y}`).join(" ");
       const area = `M ${coords[0].x} ${chartBottom} L ${polyline.split(" ").map(p => p.replace(",", " ")).join(" L ")} L ${coords[coords.length - 1].x} ${chartBottom} Z`;
-      const hits = coords.map((point, index) => `<circle class="chart-hit" cx="${point.x}" cy="${point.y}" r="9" tabindex="0" data-point="${index}" data-x="${point.x}" aria-label="查看第 ${index + 1} 个检测样本"></circle><path class="chart-focus" d="M ${point.x} ${point.y} h .01"></path>`).join("");
+      // The SVG stretches horizontally (preserveAspectRatio="none"), so a circle
+      // hit target would render as an ellipse and miss the visual point. Use a
+      // full-height column per sample instead: hovering anywhere in the column
+      // picks that sample, and the focus ring still sits on the value.
+      const hitTop = 2, hitBottom = 56;
+      const hits = coords.map((point, index) => {
+        const prev = index === 0 ? chartLeft - (coords[1] ? coords[1].x - point.x : 8) : coords[index - 1].x;
+        const next = index === coords.length - 1 ? chartRight + (point.x - (coords[index - 1] ? coords[index - 1].x : point.x - 8)) : coords[index + 1].x;
+        const left = Math.max(0, (prev + point.x) / 2);
+        const right = Math.min(320, (next + point.x) / 2);
+        const width = Math.max(4, right - left);
+        return `<rect class="chart-hit" x="${left.toFixed(1)}" y="${hitTop}" width="${width.toFixed(1)}" height="${hitBottom - hitTop}" tabindex="0" data-point="${index}" data-x="${point.x}" aria-label="查看第 ${index + 1} 个检测样本"></rect>`
+          + `<path class="chart-focus" d="M ${point.x} ${point.y} h .01"></path>`;
+      }).join("");
       const latest = coords[coords.length - 1];
       return `<div class="sparkline"><svg viewBox="0 0 320 58" preserveAspectRatio="none" aria-hidden="true"><line class="chart-baseline" x1="4" y1="48" x2="316" y2="48"/><path class="chart-area" d="${area}"/>${coords.length > 1 ? `<polyline class="chart-line" points="${polyline}"/>` : ""}<path class="chart-point" d="M ${latest.x} ${latest.y} h .01"></path>${hits}</svg><div class="chart-tooltip" role="tooltip" hidden></div></div>`;
     }
@@ -14827,20 +14854,35 @@ __AG_WEB_PY_EOF__
       const after = point.status || "Unknown";
       const status = before && before !== after ? `${before} → ${after}` : after;
       tooltip.innerHTML = `<div class="tooltip-title">${esc(fmtDate(point.at))}</div><div class="tooltip-row"><span>当时流量</span><strong>${fmtNum(point.value)} GB</strong></div><div class="tooltip-row"><span>ECS 状态</span><strong>${esc(status)}</strong></div><div class="tooltip-row"><span>执行动作</span><strong>${esc(actionText(point))}</strong></div><div class="tooltip-row"><span>检测结果</span><strong>${esc(point.message || "历史样本无详细结果")}</strong></div>`;
+      // Any ancestor with a transform (the card lifts on hover) becomes the
+      // containing block for position:fixed. Move the tooltip to <body> so its
+      // coordinates are always viewport coordinates.
+      if (tooltip.parentElement !== document.body) {
+        document.body.appendChild(tooltip);
+        tooltip.dataset.owner = card ? String(card.dataset.index) : "";
+      }
       tooltip.hidden = false;
       requestAnimationFrame(() => {
-        const x = pointerX === null ? target.getBoundingClientRect().left + target.getBoundingClientRect().width / 2 : pointerX;
-        const y = target.getBoundingClientRect().top;
+        // Fixed positioning, so work in viewport coordinates: the anchor is the
+        // sample's column (or the real cursor when we have one).
+        const rect = container.getBoundingClientRect();
+        const vbWidth = 320;
+        const svgX = Number(target.dataset.x || vbWidth / 2);
+        let anchorX = rect.left + (svgX / vbWidth) * rect.width;
+        if (pointerX !== null) anchorX = pointerX;
         const width = tooltip.offsetWidth;
-        const clampedX = Math.max(width / 2 + 8, Math.min(window.innerWidth - width / 2 - 8, x));
+        const clampedX = Math.max(width / 2 + 8, Math.min(window.innerWidth - width / 2 - 8, anchorX));
         tooltip.style.left = `${clampedX}px`;
-        tooltip.style.top = `${Math.max(8, y)}px`;
-        tooltip.style.setProperty("--tip-arrow", "50%");
+        tooltip.style.top = `${rect.top}px`;
+        // The arrow keeps pointing at the sample even after the panel is clamped.
+        const arrow = Math.max(16, Math.min(width - 16, width / 2 + (anchorX - clampedX)));
+        tooltip.style.setProperty("--tip-arrow", `${arrow}px`);
       });
     }
 
     function hideChartTooltip(target) {
-      const tooltip = target.closest(".sparkline")?.querySelector(".chart-tooltip");
+      const tooltip = target?.closest(".sparkline")?.querySelector(".chart-tooltip")
+        || document.querySelector(".chart-tooltip:not([hidden])");
       if (tooltip) tooltip.hidden = true;
     }
 
@@ -15002,7 +15044,12 @@ __AG_WEB_PY_EOF__
       const nearest = hits.reduce((best, hit) => Math.abs(Number(hit.dataset.x) - viewX) < Math.abs(Number(best.dataset.x) - viewX) ? hit : best, hits[0]);
       showChartTooltip(nearest, event.clientX);
     });
-    $("instances").addEventListener("pointerout", event => { const sparkline = event.target.closest(".sparkline"); if (sparkline && !sparkline.contains(event.relatedTarget)) hideChartTooltip(sparkline.querySelector(".chart-hit")); });
+    $("instances").addEventListener("pointerout", event => {
+      const sparkline = event.target.closest(".sparkline");
+      if (!sparkline || sparkline.contains(event.relatedTarget)) return;
+      const tooltip = sparkline.querySelector(".chart-tooltip");
+      if (tooltip) tooltip.hidden = true;
+    });
     $("instances").addEventListener("focusin", event => { const target = event.target.closest(".chart-hit"); if (target) showChartTooltip(target); });
     $("instances").addEventListener("focusout", event => { const target = event.target.closest(".chart-hit"); if (target) hideChartTooltip(target); });
     $("instances").addEventListener("pointerdown", event => { const target = event.target.closest(".chart-hit"); if (target) { event.stopPropagation(); showChartTooltip(target); } });
@@ -15988,7 +16035,8 @@ __AG_WEB_HTML_EOF__
         <div class="head-actions">
           <div class="theme-menu" id="themeMenu"></div>
           <div class="theme-menu" id="accentMenu"></div>
-          <a class="btn ghost lang-btn" href="/" title="返回经典控制台" aria-label="返回经典控制台">⌂</a>
+          <button class="btn ghost lang-btn" type="button" id="updateCheckBtn" title="检查更新" aria-label="检查更新">⟳</button>
+          <button class="btn ghost lang-btn" type="button" id="backToConsoleBtn" title="返回经典控制台" aria-label="返回经典控制台">⌂</button>
           <button class="btn ghost lang-btn" type="button" id="logoutBtn" title="退出登录">⏻</button>
         </div>
       </div>
@@ -16549,6 +16597,7 @@ __AG_WEB_CDT_CSS_EOF__
     ["accounts", "实例管理"],
     ["groups", "分组管理"],
     ["domains", "域名管理"],
+    ["logs", "运行日志"],
     ["config", "设置"],
   ];
   var SUB_TABS = [
@@ -17298,6 +17347,10 @@ __AG_WEB_CDT_CSS_EOF__
     else if (state.tab === "accounts") body.innerHTML = accountsBody();
     else if (state.tab === "groups") body.innerHTML = groupsBody();
     else if (state.tab === "domains") body.innerHTML = domainsBody();
+    else if (state.tab === "logs") {
+      body.innerHTML = logsSubBody();
+      loadLogs();
+    }
     else body.innerHTML = configBody();
     bindBody();
   }
@@ -17697,6 +17750,19 @@ __AG_WEB_CDT_CSS_EOF__
     }
   }
 
+  function loadLogs() {
+    var box = $("logView");
+    if (!box) return;
+    api("/api/logs?limit=300")
+      .then(function (r) {
+        var lines = r.lines || [];
+        box.textContent = lines.length ? lines.join(String.fromCharCode(10)) : "暂无日志";
+      })
+      .catch(function (e) {
+        box.textContent = "读取日志失败：" + e.message;
+      });
+  }
+
   function collectSettings() {
     var body = {};
     document.querySelectorAll("[data-setting]").forEach(function (el) {
@@ -17789,6 +17855,32 @@ __AG_WEB_CDT_CSS_EOF__
 
   $("logoutBtn").addEventListener("click", function () {
     api("/api/logout", { method: "POST", body: {} }).catch(function () {}).then(showAuth);
+  });
+
+  // Switching back must clear the remembered choice first, otherwise the
+  // classic console's boot redirect sends us straight back here.
+  $("backToConsoleBtn").addEventListener("click", function () {
+    try { localStorage.setItem("ag-ui", "console"); } catch (_) {}
+    window.location.assign("/");
+  });
+
+  $("updateCheckBtn").addEventListener("click", function () {
+    var button = $("updateCheckBtn");
+    button.disabled = true;
+    api("/api/update")
+      .then(function (data) {
+        var current = data.current_version || "";
+        if (!data.available) {
+          toast("当前已是 v" + current + "，没有新版本");
+          return;
+        }
+        var latest = data.latest_version || "未知";
+        api("/api/update/install", { method: "POST", body: { target_version: latest } })
+          .then(function () { toast("已开始更新到 v" + latest + "，服务会自动重启"); })
+          .catch(function (err) { toast("更新失败：" + err.message, true); });
+      })
+      .catch(function (err) { toast("检查更新失败：" + err.message, true); })
+      .then(function () { button.disabled = false; });
   });
 
   /* ---------- boot ---------- */
@@ -18127,20 +18219,23 @@ def load_config():
     return config
 
 
-def sync_account_views(config):
+def sync_account_views(config, source=None):
     """Keep ``accounts`` and ``users`` describing the same instances.
 
     The scheduling panel edits ``accounts``; the classic console, the daemon
-    cycle, the bot and the backup format all read ``users``. Without a bridge
-    an instance added in one panel would be invisible in the other, so:
+    cycle, the bot and the backup format all read ``users``. Two separate
+    stores drift apart, so every save path calls this to write both sides.
 
-    * ``accounts`` is the source of truth for identity (name / AK / region /
-      instance id) and for ``quota_gb`` -> ``traffic_limit_gb``.
-    * Fields only the classic console has (``actions_enabled``,
-      ``instance_log_enabled``, ``paused``, ``billing``, ``schedule``) are kept
-      from the matching ``users`` row.
-    * A ``users`` row with no ``accounts`` twin is imported into ``accounts``,
-      so an install upgraded from before the scheduling panel keeps working.
+    ``source`` names the side that was just edited and therefore wins when the
+    two disagree (``"users"`` from the classic console, ``"accounts"`` from the
+    scheduling panel). ``None`` means load time: no side is authoritative, so
+    each field is taken from whichever side actually holds a value and stored
+    values are never replaced by stale defaults.
+
+    Shared fields map 1:1: name/ak/sk/region/instance_id and
+    ``quota_gb`` <-> ``traffic_limit_gb``. Fields that only the classic console
+    has (actions_enabled, instance_log_enabled, paused, billing, schedule,
+    stop_mode, site) stay on ``users`` and are carried over untouched.
 
     Idempotent, and only mutates the dict it is given; nothing is written to
     disk here.
@@ -18152,10 +18247,9 @@ def sync_account_views(config):
     if not isinstance(accounts, list):
         accounts = []
 
-    # A classic-only install has users and no accounts yet: import them so the
-    # scheduling panel can see the instances, then derive users from accounts.
-    # When accounts is empty there is nothing to derive from, so leave users
-    # exactly as the operator configured them.
+    # Classic-only install: no accounts yet. Import every classic instance so
+    # the scheduling panel can see them, and leave the users list untouched —
+    # rebuilding it from an empty accounts list would wipe the configuration.
     if not accounts:
         for user in users:
             if not isinstance(user, dict):
@@ -18163,6 +18257,10 @@ def sync_account_views(config):
             instance_id = str(user.get("instance_id") or "").strip()
             if not instance_id:
                 continue
+            try:
+                quota = float(user.get("traffic_limit_gb") or 200)
+            except (TypeError, ValueError):
+                quota = 200.0
             accounts.append(
                 {
                     "id": instance_id,
@@ -18171,7 +18269,7 @@ def sync_account_views(config):
                     "access_key_secret": str(user.get("sk") or ""),
                     "region": str(user.get("region") or ""),
                     "instance_id": instance_id,
-                    "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                    "quota_gb": quota,
                     "site": "cn" if str(user.get("site") or "") == "cn" else "global",
                     "ddns_enabled": bool(user.get("ddns_enabled", True)),
                     "billing_enabled": bool(user.get("billing_enabled", True)),
@@ -18189,7 +18287,28 @@ def sync_account_views(config):
         if key:
             by_instance[key] = user
 
-    from_accounts = []
+    def pick(account, user, user_key, account_key):
+        acc_val = account.get(account_key)
+        user_val = user.get(user_key)
+        if source == "accounts":
+            return acc_val if acc_val not in (None, "") else user_val
+        if source == "users":
+            return user_val if user_val not in (None, "") else acc_val
+        # Load time: a present user value wins, so a value saved by the
+        # classic console is never reverted to a stale account copy.
+        if user_val not in (None, ""):
+            return user_val
+        return acc_val
+
+    def as_float(value):
+        if value in (None, ""):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    rebuilt = []
     seen = set()
     for account in accounts:
         if not isinstance(account, dict):
@@ -18198,34 +18317,55 @@ def sync_account_views(config):
         if not instance_id or instance_id in seen:
             continue
         seen.add(instance_id)
-        source = by_instance.get(instance_id, {})
-        quota = account.get("quota_gb")
-        try:
-            quota_value = float(quota) if quota is not None else float(
-                source.get("traffic_limit_gb") or 200
-            )
-        except (TypeError, ValueError):
+        user = by_instance.get(instance_id, {})
+
+        acc_quota = as_float(account.get("quota_gb"))
+        user_quota = as_float(user.get("traffic_limit_gb"))
+        if source == "users" and user_quota is not None:
+            quota_value = user_quota
+        elif acc_quota is not None:
+            quota_value = acc_quota
+        elif user_quota is not None:
+            quota_value = user_quota
+        else:
             quota_value = 200.0
+
         row = {
-            "name": str(account.get("name") or source.get("name") or instance_id),
-            "ak": str(account.get("access_key_id") or source.get("ak") or ""),
-            "sk": str(account.get("access_key_secret") or source.get("sk") or ""),
-            "region": str(account.get("region") or source.get("region") or ""),
+            "name": pick(account, user, "name", "name") or instance_id,
+            "ak": pick(account, user, "ak", "access_key_id") or "",
+            "sk": pick(account, user, "sk", "access_key_secret") or "",
+            "region": pick(account, user, "region", "region") or "",
             "instance_id": instance_id,
             "traffic_limit_gb": quota_value,
-            "actions_enabled": bool(source.get("actions_enabled", True)),
-            "paused": bool(source.get("paused", False)),
-            "instance_log_enabled": bool(source.get("instance_log_enabled", False)),
+            "actions_enabled": bool(user.get("actions_enabled", True)),
+            "paused": bool(user.get("paused", False)),
+            "instance_log_enabled": bool(user.get("instance_log_enabled", False)),
         }
         for key in ("stop_mode", "billing", "schedule", "site"):
-            if source.get(key) is not None:
-                row[key] = source[key]
-        from_accounts.append(row)
+            if user.get(key) is not None:
+                row[key] = user[key]
+        rebuilt.append(row)
 
-    # Import classic-only instances so both panels list the same machines.
+        # Mirror the merged result back so both stores agree after this call.
+        account["name"] = row["name"]
+        account["access_key_id"] = row["ak"]
+        account["access_key_secret"] = row["sk"]
+        account["region"] = row["region"]
+        account["instance_id"] = instance_id
+        account["quota_gb"] = quota_value
+        account.setdefault("id", instance_id)
+        account.setdefault("site", row.get("site") or "global")
+        account.setdefault("ddns_enabled", True)
+        account.setdefault("billing_enabled", True)
+        account.setdefault("group_ids", [])
+
+    # A users row with no accounts twin becomes an account, so a classic-only
+    # install (or an instance added in the classic console) is visible in the
+    # scheduling panel.
     for instance_id, user in by_instance.items():
         if instance_id in seen:
             continue
+        quota = as_float(user.get("traffic_limit_gb"))
         accounts.append(
             {
                 "id": instance_id,
@@ -18234,24 +18374,15 @@ def sync_account_views(config):
                 "access_key_secret": str(user.get("sk") or ""),
                 "region": str(user.get("region") or ""),
                 "instance_id": instance_id,
-                "quota_gb": float(user.get("traffic_limit_gb") or 200),
-                "site": "cn" if str(user.get("site") or "") in ("cn", "china") else "global",
+                "quota_gb": quota if quota is not None else 200.0,
+                "site": "cn" if str(user.get("site") or "") == "cn" else "global",
                 "ddns_enabled": bool(user.get("ddns_enabled", True)),
                 "billing_enabled": bool(user.get("billing_enabled", True)),
                 "group_ids": list(user.get("group_ids") or []),
             }
         )
 
-    # Classic-only rows stay as they are: dropping them would silently stop
-    # monitoring machines the operator configured before the scheduling panel
-    # existed. They are also mirrored into accounts above, so both panels
-    # list every instance.
-    classic_only = [
-        user
-        for instance_id, user in by_instance.items()
-        if instance_id not in seen
-    ]
-    config["users"] = from_accounts + classic_only
+    config["users"] = rebuilt
     config["accounts"] = accounts
     return config
 
@@ -21336,8 +21467,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.1"
-LOCAL_RELEASE_ID = "5d0a0a9d3ff712eaf5c88589f31ba18e1e6c0fce4f01f374dd7f5df1edad5e98"
+APP_VERSION = "1.8.2"
+LOCAL_RELEASE_ID = "a64aca01ef2f5d9f67eba21f5ab55b6ea622978ac950385a8ea97fba437dde76"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

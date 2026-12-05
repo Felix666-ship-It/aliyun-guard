@@ -578,6 +578,8 @@
       min-width: 0;
       display: flex;
       flex-direction: column;
+      position: relative;
+      z-index: 1;
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: var(--radius-l);
@@ -693,6 +695,8 @@
     @keyframes chartPulse { 0% { stroke-width: 3; opacity: 1; } 70% { stroke-width: 10; opacity: .18; } 100% { stroke-width: 3; opacity: 1; } }
     .chart-focus { fill: none; stroke: var(--chart); stroke-width: 6; stroke-linecap: round; vector-effect: non-scaling-stroke; opacity: 0; pointer-events: none; transition: opacity .12s ease; }
     .chart-hit { fill: transparent; stroke: transparent; cursor: crosshair; outline: none; }
+    .chart-hit:hover, .chart-hit:focus { fill: color-mix(in srgb, var(--chart) 8%, transparent); }
+    .chart-hit:focus-visible { fill: color-mix(in srgb, var(--chart) 12%, transparent); }
     .chart-hit:hover + .chart-focus, .chart-hit:focus + .chart-focus { opacity: 1; }
     .chart-empty {
       position: absolute;
@@ -704,12 +708,14 @@
       pointer-events: none;
     }
     .chart-tooltip {
+      /* Fixed so it escapes the card's overflow clipping and every sibling
+         stacking context. JS sets left/top in viewport coordinates. */
       position: fixed;
-      z-index: 120;
+      z-index: 320;
       left: 0;
       top: 0;
-      transform: translate(-50%, calc(-100% - 14px));
-      width: min(290px, calc(100% - 8px));
+      transform: translate(-50%, calc(-100% - 10px));
+      width: min(290px, calc(100vw - 24px));
       padding: 11px 13px;
       color: var(--ink-soft);
       background: var(--tip-bg);
@@ -720,7 +726,9 @@
       font-size: 11.5px;
       line-height: 1.5;
     }
-    [data-theme="light"] .chart-tooltip { color: #dbe7f5; }
+    /* The tooltip is reparented to <body> and always sits on the dark --tip-bg
+       panel, so its text colours are fixed rather than theme-driven. */
+    .chart-tooltip, [data-theme="light"] .chart-tooltip { color: #dbe7f5; }
     .chart-tooltip::after {
       content: "";
       position: absolute;
@@ -733,9 +741,9 @@
       border-bottom: 1px solid var(--line-strong);
       transform: translateX(-50%) rotate(45deg);
     }
-    .tooltip-title { font-size: 12px; font-weight: 750; margin-bottom: 6px; color: var(--ink); }
+    .tooltip-title { font-size: 12px; font-weight: 750; margin-bottom: 6px; color: #ffffff; }
     .tooltip-row { display: grid; grid-template-columns: 60px minmax(0, 1fr); gap: 8px; }
-    .tooltip-row span { color: var(--muted); }
+    .tooltip-row span { color: #93a7c4; }
     .tooltip-row strong { font-weight: 600; overflow-wrap: anywhere; }
 
     .next-line { margin-top: 10px; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 7px; }
@@ -1845,7 +1853,20 @@
       });
       const polyline = coords.map(point => `${point.x},${point.y}`).join(" ");
       const area = `M ${coords[0].x} ${chartBottom} L ${polyline.split(" ").map(p => p.replace(",", " ")).join(" L ")} L ${coords[coords.length - 1].x} ${chartBottom} Z`;
-      const hits = coords.map((point, index) => `<circle class="chart-hit" cx="${point.x}" cy="${point.y}" r="9" tabindex="0" data-point="${index}" data-x="${point.x}" aria-label="查看第 ${index + 1} 个检测样本"></circle><path class="chart-focus" d="M ${point.x} ${point.y} h .01"></path>`).join("");
+      // The SVG stretches horizontally (preserveAspectRatio="none"), so a circle
+      // hit target would render as an ellipse and miss the visual point. Use a
+      // full-height column per sample instead: hovering anywhere in the column
+      // picks that sample, and the focus ring still sits on the value.
+      const hitTop = 2, hitBottom = 56;
+      const hits = coords.map((point, index) => {
+        const prev = index === 0 ? chartLeft - (coords[1] ? coords[1].x - point.x : 8) : coords[index - 1].x;
+        const next = index === coords.length - 1 ? chartRight + (point.x - (coords[index - 1] ? coords[index - 1].x : point.x - 8)) : coords[index + 1].x;
+        const left = Math.max(0, (prev + point.x) / 2);
+        const right = Math.min(320, (next + point.x) / 2);
+        const width = Math.max(4, right - left);
+        return `<rect class="chart-hit" x="${left.toFixed(1)}" y="${hitTop}" width="${width.toFixed(1)}" height="${hitBottom - hitTop}" tabindex="0" data-point="${index}" data-x="${point.x}" aria-label="查看第 ${index + 1} 个检测样本"></rect>`
+          + `<path class="chart-focus" d="M ${point.x} ${point.y} h .01"></path>`;
+      }).join("");
       const latest = coords[coords.length - 1];
       return `<div class="sparkline"><svg viewBox="0 0 320 58" preserveAspectRatio="none" aria-hidden="true"><line class="chart-baseline" x1="4" y1="48" x2="316" y2="48"/><path class="chart-area" d="${area}"/>${coords.length > 1 ? `<polyline class="chart-line" points="${polyline}"/>` : ""}<path class="chart-point" d="M ${latest.x} ${latest.y} h .01"></path>${hits}</svg><div class="chart-tooltip" role="tooltip" hidden></div></div>`;
     }
@@ -2273,20 +2294,35 @@
       const after = point.status || "Unknown";
       const status = before && before !== after ? `${before} → ${after}` : after;
       tooltip.innerHTML = `<div class="tooltip-title">${esc(fmtDate(point.at))}</div><div class="tooltip-row"><span>当时流量</span><strong>${fmtNum(point.value)} GB</strong></div><div class="tooltip-row"><span>ECS 状态</span><strong>${esc(status)}</strong></div><div class="tooltip-row"><span>执行动作</span><strong>${esc(actionText(point))}</strong></div><div class="tooltip-row"><span>检测结果</span><strong>${esc(point.message || "历史样本无详细结果")}</strong></div>`;
+      // Any ancestor with a transform (the card lifts on hover) becomes the
+      // containing block for position:fixed. Move the tooltip to <body> so its
+      // coordinates are always viewport coordinates.
+      if (tooltip.parentElement !== document.body) {
+        document.body.appendChild(tooltip);
+        tooltip.dataset.owner = card ? String(card.dataset.index) : "";
+      }
       tooltip.hidden = false;
       requestAnimationFrame(() => {
-        const x = pointerX === null ? target.getBoundingClientRect().left + target.getBoundingClientRect().width / 2 : pointerX;
-        const y = target.getBoundingClientRect().top;
+        // Fixed positioning, so work in viewport coordinates: the anchor is the
+        // sample's column (or the real cursor when we have one).
+        const rect = container.getBoundingClientRect();
+        const vbWidth = 320;
+        const svgX = Number(target.dataset.x || vbWidth / 2);
+        let anchorX = rect.left + (svgX / vbWidth) * rect.width;
+        if (pointerX !== null) anchorX = pointerX;
         const width = tooltip.offsetWidth;
-        const clampedX = Math.max(width / 2 + 8, Math.min(window.innerWidth - width / 2 - 8, x));
+        const clampedX = Math.max(width / 2 + 8, Math.min(window.innerWidth - width / 2 - 8, anchorX));
         tooltip.style.left = `${clampedX}px`;
-        tooltip.style.top = `${Math.max(8, y)}px`;
-        tooltip.style.setProperty("--tip-arrow", "50%");
+        tooltip.style.top = `${rect.top}px`;
+        // The arrow keeps pointing at the sample even after the panel is clamped.
+        const arrow = Math.max(16, Math.min(width - 16, width / 2 + (anchorX - clampedX)));
+        tooltip.style.setProperty("--tip-arrow", `${arrow}px`);
       });
     }
 
     function hideChartTooltip(target) {
-      const tooltip = target.closest(".sparkline")?.querySelector(".chart-tooltip");
+      const tooltip = target?.closest(".sparkline")?.querySelector(".chart-tooltip")
+        || document.querySelector(".chart-tooltip:not([hidden])");
       if (tooltip) tooltip.hidden = true;
     }
 
@@ -2448,7 +2484,12 @@
       const nearest = hits.reduce((best, hit) => Math.abs(Number(hit.dataset.x) - viewX) < Math.abs(Number(best.dataset.x) - viewX) ? hit : best, hits[0]);
       showChartTooltip(nearest, event.clientX);
     });
-    $("instances").addEventListener("pointerout", event => { const sparkline = event.target.closest(".sparkline"); if (sparkline && !sparkline.contains(event.relatedTarget)) hideChartTooltip(sparkline.querySelector(".chart-hit")); });
+    $("instances").addEventListener("pointerout", event => {
+      const sparkline = event.target.closest(".sparkline");
+      if (!sparkline || sparkline.contains(event.relatedTarget)) return;
+      const tooltip = sparkline.querySelector(".chart-tooltip");
+      if (tooltip) tooltip.hidden = true;
+    });
     $("instances").addEventListener("focusin", event => { const target = event.target.closest(".chart-hit"); if (target) showChartTooltip(target); });
     $("instances").addEventListener("focusout", event => { const target = event.target.closest(".chart-hit"); if (target) hideChartTooltip(target); });
     $("instances").addEventListener("pointerdown", event => { const target = event.target.closest(".chart-hit"); if (target) { event.stopPropagation(); showChartTooltip(target); } });

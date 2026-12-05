@@ -320,20 +320,23 @@ def load_config():
     return config
 
 
-def sync_account_views(config):
+def sync_account_views(config, source=None):
     """Keep ``accounts`` and ``users`` describing the same instances.
 
     The scheduling panel edits ``accounts``; the classic console, the daemon
-    cycle, the bot and the backup format all read ``users``. Without a bridge
-    an instance added in one panel would be invisible in the other, so:
+    cycle, the bot and the backup format all read ``users``. Two separate
+    stores drift apart, so every save path calls this to write both sides.
 
-    * ``accounts`` is the source of truth for identity (name / AK / region /
-      instance id) and for ``quota_gb`` -> ``traffic_limit_gb``.
-    * Fields only the classic console has (``actions_enabled``,
-      ``instance_log_enabled``, ``paused``, ``billing``, ``schedule``) are kept
-      from the matching ``users`` row.
-    * A ``users`` row with no ``accounts`` twin is imported into ``accounts``,
-      so an install upgraded from before the scheduling panel keeps working.
+    ``source`` names the side that was just edited and therefore wins when the
+    two disagree (``"users"`` from the classic console, ``"accounts"`` from the
+    scheduling panel). ``None`` means load time: no side is authoritative, so
+    each field is taken from whichever side actually holds a value and stored
+    values are never replaced by stale defaults.
+
+    Shared fields map 1:1: name/ak/sk/region/instance_id and
+    ``quota_gb`` <-> ``traffic_limit_gb``. Fields that only the classic console
+    has (actions_enabled, instance_log_enabled, paused, billing, schedule,
+    stop_mode, site) stay on ``users`` and are carried over untouched.
 
     Idempotent, and only mutates the dict it is given; nothing is written to
     disk here.
@@ -345,10 +348,9 @@ def sync_account_views(config):
     if not isinstance(accounts, list):
         accounts = []
 
-    # A classic-only install has users and no accounts yet: import them so the
-    # scheduling panel can see the instances, then derive users from accounts.
-    # When accounts is empty there is nothing to derive from, so leave users
-    # exactly as the operator configured them.
+    # Classic-only install: no accounts yet. Import every classic instance so
+    # the scheduling panel can see them, and leave the users list untouched —
+    # rebuilding it from an empty accounts list would wipe the configuration.
     if not accounts:
         for user in users:
             if not isinstance(user, dict):
@@ -356,6 +358,10 @@ def sync_account_views(config):
             instance_id = str(user.get("instance_id") or "").strip()
             if not instance_id:
                 continue
+            try:
+                quota = float(user.get("traffic_limit_gb") or 200)
+            except (TypeError, ValueError):
+                quota = 200.0
             accounts.append(
                 {
                     "id": instance_id,
@@ -364,7 +370,7 @@ def sync_account_views(config):
                     "access_key_secret": str(user.get("sk") or ""),
                     "region": str(user.get("region") or ""),
                     "instance_id": instance_id,
-                    "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                    "quota_gb": quota,
                     "site": "cn" if str(user.get("site") or "") == "cn" else "global",
                     "ddns_enabled": bool(user.get("ddns_enabled", True)),
                     "billing_enabled": bool(user.get("billing_enabled", True)),
@@ -382,7 +388,28 @@ def sync_account_views(config):
         if key:
             by_instance[key] = user
 
-    from_accounts = []
+    def pick(account, user, user_key, account_key):
+        acc_val = account.get(account_key)
+        user_val = user.get(user_key)
+        if source == "accounts":
+            return acc_val if acc_val not in (None, "") else user_val
+        if source == "users":
+            return user_val if user_val not in (None, "") else acc_val
+        # Load time: a present user value wins, so a value saved by the
+        # classic console is never reverted to a stale account copy.
+        if user_val not in (None, ""):
+            return user_val
+        return acc_val
+
+    def as_float(value):
+        if value in (None, ""):
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    rebuilt = []
     seen = set()
     for account in accounts:
         if not isinstance(account, dict):
@@ -391,34 +418,55 @@ def sync_account_views(config):
         if not instance_id or instance_id in seen:
             continue
         seen.add(instance_id)
-        source = by_instance.get(instance_id, {})
-        quota = account.get("quota_gb")
-        try:
-            quota_value = float(quota) if quota is not None else float(
-                source.get("traffic_limit_gb") or 200
-            )
-        except (TypeError, ValueError):
+        user = by_instance.get(instance_id, {})
+
+        acc_quota = as_float(account.get("quota_gb"))
+        user_quota = as_float(user.get("traffic_limit_gb"))
+        if source == "users" and user_quota is not None:
+            quota_value = user_quota
+        elif acc_quota is not None:
+            quota_value = acc_quota
+        elif user_quota is not None:
+            quota_value = user_quota
+        else:
             quota_value = 200.0
+
         row = {
-            "name": str(account.get("name") or source.get("name") or instance_id),
-            "ak": str(account.get("access_key_id") or source.get("ak") or ""),
-            "sk": str(account.get("access_key_secret") or source.get("sk") or ""),
-            "region": str(account.get("region") or source.get("region") or ""),
+            "name": pick(account, user, "name", "name") or instance_id,
+            "ak": pick(account, user, "ak", "access_key_id") or "",
+            "sk": pick(account, user, "sk", "access_key_secret") or "",
+            "region": pick(account, user, "region", "region") or "",
             "instance_id": instance_id,
             "traffic_limit_gb": quota_value,
-            "actions_enabled": bool(source.get("actions_enabled", True)),
-            "paused": bool(source.get("paused", False)),
-            "instance_log_enabled": bool(source.get("instance_log_enabled", False)),
+            "actions_enabled": bool(user.get("actions_enabled", True)),
+            "paused": bool(user.get("paused", False)),
+            "instance_log_enabled": bool(user.get("instance_log_enabled", False)),
         }
         for key in ("stop_mode", "billing", "schedule", "site"):
-            if source.get(key) is not None:
-                row[key] = source[key]
-        from_accounts.append(row)
+            if user.get(key) is not None:
+                row[key] = user[key]
+        rebuilt.append(row)
 
-    # Import classic-only instances so both panels list the same machines.
+        # Mirror the merged result back so both stores agree after this call.
+        account["name"] = row["name"]
+        account["access_key_id"] = row["ak"]
+        account["access_key_secret"] = row["sk"]
+        account["region"] = row["region"]
+        account["instance_id"] = instance_id
+        account["quota_gb"] = quota_value
+        account.setdefault("id", instance_id)
+        account.setdefault("site", row.get("site") or "global")
+        account.setdefault("ddns_enabled", True)
+        account.setdefault("billing_enabled", True)
+        account.setdefault("group_ids", [])
+
+    # A users row with no accounts twin becomes an account, so a classic-only
+    # install (or an instance added in the classic console) is visible in the
+    # scheduling panel.
     for instance_id, user in by_instance.items():
         if instance_id in seen:
             continue
+        quota = as_float(user.get("traffic_limit_gb"))
         accounts.append(
             {
                 "id": instance_id,
@@ -427,24 +475,15 @@ def sync_account_views(config):
                 "access_key_secret": str(user.get("sk") or ""),
                 "region": str(user.get("region") or ""),
                 "instance_id": instance_id,
-                "quota_gb": float(user.get("traffic_limit_gb") or 200),
-                "site": "cn" if str(user.get("site") or "") in ("cn", "china") else "global",
+                "quota_gb": quota if quota is not None else 200.0,
+                "site": "cn" if str(user.get("site") or "") == "cn" else "global",
                 "ddns_enabled": bool(user.get("ddns_enabled", True)),
                 "billing_enabled": bool(user.get("billing_enabled", True)),
                 "group_ids": list(user.get("group_ids") or []),
             }
         )
 
-    # Classic-only rows stay as they are: dropping them would silently stop
-    # monitoring machines the operator configured before the scheduling panel
-    # existed. They are also mirrored into accounts above, so both panels
-    # list every instance.
-    classic_only = [
-        user
-        for instance_id, user in by_instance.items()
-        if instance_id not in seen
-    ]
-    config["users"] = from_accounts + classic_only
+    config["users"] = rebuilt
     config["accounts"] = accounts
     return config
 
