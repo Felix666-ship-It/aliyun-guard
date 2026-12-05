@@ -87,6 +87,103 @@
       --tip-bg: #10213a;
     }
 
+    /* ---------- Accent colors (applies to both styles) ----------
+       Only the brand/emphasis color changes; backgrounds, cards and glass
+       stay as the active style defines them. Mirrors the reference panel's
+       five palettes so users can keep their habitual color. */
+    html[data-accent="teal"]    { --accent: #2dd4bf; --accent-2: #38bdf8; }
+    html[data-accent="emerald"] { --accent: #10b981; --accent-2: #34d399; }
+    html[data-accent="deepblue"]{ --accent: #3b82f6; --accent-2: #60a5fa; }
+    html[data-accent="warmsun"] { --accent: #f97316; --accent-2: #fbbf24; }
+    html[data-accent="nebula"]  { --accent: #8b5cf6; --accent-2: #a78bfa; }
+    html[data-accent="crimson"] { --accent: #ef4444; --accent-2: #f87171; }
+
+    /* ---------- Style: glass (Alicloud_ECS_CDTPanel look) ----------
+       Frosted cards on a flat canvas, accent used only for borders and
+       text. Layout and behaviour are untouched; this only re-colors and
+       adds the blur, so every existing view keeps working. */
+    html[data-style="glass"][data-theme="dark"] {
+      --bg: #0b1220;
+      --bg-glow-1: transparent;
+      --bg-glow-2: transparent;
+      --surface: rgba(71, 85, 105, .5);
+      --surface-2: rgba(71, 85, 105, .34);
+      --raise: rgba(71, 85, 105, .62);
+      --line: rgba(148, 163, 184, .35);
+      --line-strong: rgba(148, 163, 184, .5);
+      --ink: #e6edf7;
+      --ink-soft: #cfdaea;
+      --muted: #8ea0bf;
+      --faint: #6b7d9c;
+      --input-bg: rgba(11, 21, 38, .55);
+      --tip-bg: #101b2e;
+      --card-blur: blur(14px) saturate(1.2);
+      --shadow: 0 18px 44px rgba(2, 6, 14, .45);
+      --shadow-soft: 0 6px 20px rgba(2, 6, 14, .3);
+    }
+    html[data-style="glass"][data-theme="light"] {
+      --bg: #ffffff;
+      --bg-glow-1: transparent;
+      --bg-glow-2: transparent;
+      --surface: rgba(255, 255, 255, .3);
+      --surface-2: rgba(255, 255, 255, .55);
+      --raise: rgba(255, 255, 255, .75);
+      --line: rgba(37, 99, 235, .25);
+      --line-strong: rgba(37, 99, 235, .42);
+      --ink: #0f172a;
+      --ink-soft: #24324b;
+      --muted: #64748b;
+      --faint: #8593ab;
+      --input-bg: rgba(255, 255, 255, .75);
+      --tip-bg: #10213a;
+      --card-blur: blur(14px) saturate(1.2);
+      --shadow: 0 18px 40px rgba(15, 30, 60, .1);
+      --shadow-soft: 0 6px 18px rgba(15, 30, 60, .07);
+    }
+
+    /* Accent overrides win over each style's own brand pair. */
+    html[data-accent] {
+      --brand: var(--accent);
+      --brand-2: var(--accent-2);
+      --brand-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+      --brand-line: color-mix(in srgb, var(--accent) 42%, transparent);
+      --chart: var(--accent);
+    }
+    html[data-theme="light"][data-accent] { --brand-ink: #ffffff; }
+    html[data-theme="dark"][data-accent] { --brand-ink: #06251f; }
+
+    /* Glass style: cards become frosted, borders carry the accent, and the
+       decorative background glows are removed (flat canvas). */
+    html[data-style="glass"] .body-glow { display: none; }
+    html[data-style="glass"] .instance-card,
+    html[data-style="glass"] .panel,
+    html[data-style="glass"] .stat,
+    html[data-style="glass"] .node-row,
+    html[data-style="glass"] .login-card,
+    html[data-style="glass"] .sidenav,
+    html[data-style="glass"] .topbar {
+      backdrop-filter: var(--card-blur, blur(14px));
+      -webkit-backdrop-filter: var(--card-blur, blur(14px));
+    }
+    html[data-style="glass"] .instance-card,
+    html[data-style="glass"] .panel,
+    html[data-style="glass"] .stat {
+      border-color: var(--line);
+      box-shadow: var(--shadow-soft);
+    }
+    html[data-style="glass"] .nav-item.active {
+      border: 1px solid var(--brand-line);
+      box-shadow: none;
+    }
+    html[data-style="glass"] .button.primary {
+      background: var(--brand-soft);
+      color: var(--brand);
+      border: 1.5px solid var(--brand-line);
+    }
+    html[data-style="glass"] .button.primary:hover {
+      background: color-mix(in srgb, var(--brand) 22%, transparent);
+    }
+
     /* ---------- Base ---------- */
     * { box-sizing: border-box; }
     html { min-width: 320px; background: var(--bg); }
@@ -351,6 +448,61 @@
       border-bottom: 1px solid var(--line);
     }
     .topbar-actions { display: flex; align-items: center; gap: 8px; }
+    /* Desktop keeps the brand in the sidebar; the topbar copy exists only for
+       the narrow layout where the sidebar collapses. */
+    .topbar .brand { display: none; }
+
+    /* ---------- Palette (theme + accent picker) ---------- */
+    .theme-menu-wrap { position: relative; }
+    .palette-panel {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      z-index: 40;
+      width: 268px;
+      padding: 14px;
+      background: var(--raise);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    html[data-style="glass"] .palette-panel {
+      /* Opaque enough that page content never bleeds through the labels. */
+      background: var(--bg);
+      border-color: var(--line-strong);
+      backdrop-filter: var(--card-blur, blur(14px));
+      -webkit-backdrop-filter: var(--card-blur, blur(14px));
+      box-shadow: 0 24px 60px rgba(2, 6, 14, .55);
+    }
+    .palette-section + .palette-section { margin-top: 14px; }
+    .palette-label { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); margin-bottom: 8px; }
+    .palette-options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .palette-option {
+      padding: 8px 10px;
+      border: 1.5px solid var(--line);
+      border-radius: var(--radius-s);
+      background: transparent;
+      color: var(--ink-soft);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      cursor: pointer;
+      text-align: left;
+    }
+    .palette-option:hover { border-color: var(--brand-line); color: var(--ink); }
+    .palette-option.active { border-color: var(--brand); color: var(--brand); font-weight: 700; }
+    .palette-swatches { display: flex; gap: 8px; }
+    .palette-swatch {
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      cursor: pointer;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .18);
+    }
+    .palette-swatch.active { border-color: var(--ink); box-shadow: inset 0 0 0 2px var(--raise); }
+    .palette-swatch:focus-visible, .palette-option:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
     .main {
       grid-area: main;
       width: min(1280px, 100%);
@@ -523,6 +675,9 @@
     .sparkline svg { width: 100%; height: 64px; display: block; overflow: visible; }
     .chart-baseline { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 3 5; vector-effect: non-scaling-stroke; }
     .chart-area { fill: url(#agArea); stroke: none; }
+    /* CSS can style SVG stops, so the sparkline fill follows --chart. */
+    .chart-stop-a { stop-color: var(--chart); }
+    .chart-stop-b { stop-color: var(--chart); }
     .chart-line { fill: none; stroke: var(--chart); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
     .chart-point { fill: none; stroke: var(--chart); stroke-width: 3; stroke-linecap: round; vector-effect: non-scaling-stroke; animation: chartPulse 2.6s ease-out infinite; }
     @keyframes chartPulse { 0% { stroke-width: 3; opacity: 1; } 70% { stroke-width: 10; opacity: .18; } 100% { stroke-width: 3; opacity: 1; } }
@@ -711,8 +866,8 @@
       overflow: auto;
       margin: 0;
       padding: 18px;
-      color: #d9efe6;
-      background: #0b1220;
+      color: var(--log-ink, #d9efe6);
+      background: var(--log-bg, #0b1220);
       border: 1px solid var(--line);
       border-radius: var(--radius-l);
       font: 12px/1.7 var(--mono);
@@ -720,7 +875,7 @@
       overflow-wrap: anywhere;
       box-shadow: var(--shadow-soft);
     }
-    [data-theme="light"] .log-view { color: #d3e6de; }
+    [data-theme="light"] .log-view { color: var(--log-ink, #d3e6de); }
 
     /* ---------- System rows ---------- */
     .system-list { display: grid; gap: 11px; }
@@ -876,8 +1031,8 @@
   <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
     <defs>
       <linearGradient id="agArea" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0" stop-color="#2dd4bf" stop-opacity=".3"/>
-        <stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/>
+        <stop class="chart-stop-a" offset="0" stop-opacity=".3"/>
+        <stop class="chart-stop-b" offset="1" stop-opacity="0"/>
       </linearGradient>
     </defs>
   </svg>
@@ -935,6 +1090,23 @@
         <div><div class="brand-name">Aliyun Guard</div><div class="brand-sub" id="appVersionTop">Web Console</div></div>
       </div>
       <div class="topbar-actions">
+        <div class="theme-menu-wrap">
+          <button id="paletteToggle" class="icon-button" type="button" title="主题与配色" aria-label="主题与配色" aria-expanded="false" data-icon="palette"></button>
+          <div id="palettePanel" class="palette-panel" hidden>
+            <div class="palette-section">
+              <div class="palette-label">视觉风格</div>
+              <div id="styleOptions" class="palette-options"></div>
+            </div>
+            <div class="palette-section">
+              <div class="palette-label">明暗</div>
+              <div id="themeOptions" class="palette-options"></div>
+            </div>
+            <div class="palette-section">
+              <div class="palette-label">强调色</div>
+              <div id="accentOptions" class="palette-swatches"></div>
+            </div>
+          </div>
+        </div>
         <button id="themeToggle" class="icon-button" type="button" title="切换明暗主题" aria-label="切换明暗主题"></button>
         <button id="refreshButton" class="icon-button" type="button" title="刷新" aria-label="刷新" data-icon="refresh-cw"></button>
         <button id="logoutButton" class="icon-button" type="button" title="退出登录" aria-label="退出登录" data-icon="log-out"></button>
@@ -1437,7 +1609,8 @@
       "chevron-down": '<path d="m6 9 6 6 6-6"/>',
       "more-horizontal": '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
       "sun": '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
-      "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'
+      "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+      "palette": '<circle cx="13.5" cy="6.5" r=".6" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".6" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".6" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".6" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.83-.44-1.12-.29-.29-.44-.65-.44-1.13a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2z"/>'
     };
     const icon = (name, className = "") => `<svg class="icon ${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.activity}</svg>`;
     document.querySelectorAll("[data-icon]").forEach(el => { el.innerHTML = icon(el.dataset.icon); });
@@ -1502,14 +1675,117 @@
     $("confirmForm").addEventListener("submit", event => { event.preventDefault(); closeConfirm(event.submitter ? event.submitter.value : "cancel"); });
     $("confirmDialog").addEventListener("cancel", event => { event.preventDefault(); closeConfirm("cancel"); });
 
-    function applyTheme(theme) {
-      document.documentElement.dataset.theme = theme;
-      try { localStorage.setItem("ag-theme", theme); } catch (_) {}
-      $("themeToggle").innerHTML = icon(theme === "dark" ? "sun" : "moon");
+    // ---------- Appearance: style × light/dark × accent ----------
+    // Three independent axes, persisted separately. "style" picks the visual
+    // language (teal console vs. the frosted-glass CDTPanel look), "accent"
+    // only recolors emphasis, and the theme toggle still flips light/dark.
+    const APPEARANCE = {
+      styles: [
+        { id: "console", label: "经典控制台" },
+        { id: "glass", label: "磨砂面板" },
+      ],
+      themes: [
+        { id: "dark", label: "暗色" },
+        { id: "light", label: "亮色" },
+      ],
+      accents: [
+        { id: "teal", label: "青碧", color: "#2dd4bf" },
+        { id: "emerald", label: "森之韵", color: "#10b981" },
+        { id: "deepblue", label: "深海谧", color: "#3b82f6" },
+        { id: "warmsun", label: "暖阳橘", color: "#f97316" },
+        { id: "nebula", label: "紫微星", color: "#8b5cf6" },
+        { id: "crimson", label: "绯红月", color: "#ef4444" },
+      ],
+    };
+
+    function readStored(key, allowed, fallback) {
+      let value = null;
+      try { value = localStorage.getItem(key); } catch (_) {}
+      return allowed.includes(value) ? value : fallback;
     }
+
+    function currentAppearance() {
+      const root = document.documentElement;
+      return {
+        style: root.dataset.style || "console",
+        theme: root.dataset.theme || "dark",
+        accent: root.dataset.accent || "teal",
+      };
+    }
+
+    function applyAppearance(next) {
+      const root = document.documentElement;
+      if (next.style) { root.dataset.style = next.style; try { localStorage.setItem("ag-style", next.style); } catch (_) {} }
+      if (next.theme) { root.dataset.theme = next.theme; try { localStorage.setItem("ag-theme", next.theme); } catch (_) {} }
+      if (next.accent) { root.dataset.accent = next.accent; try { localStorage.setItem("ag-accent", next.accent); } catch (_) {} }
+      renderPalette();
+    }
+
+    function applyTheme(theme) { applyAppearance({ theme }); }
+
+    function renderPalette() {
+      const active = currentAppearance();
+      $("themeToggle").innerHTML = icon(active.theme === "dark" ? "sun" : "moon");
+      const styleBox = $("styleOptions");
+      if (styleBox) {
+        styleBox.innerHTML = APPEARANCE.styles.map(item =>
+          `<button class="palette-option${active.style === item.id ? " active" : ""}" type="button" data-style-id="${item.id}">${esc(item.label)}</button>`
+        ).join("");
+      }
+      const themeBox = $("themeOptions");
+      if (themeBox) {
+        themeBox.innerHTML = APPEARANCE.themes.map(item =>
+          `<button class="palette-option${active.theme === item.id ? " active" : ""}" type="button" data-theme-id="${item.id}">${esc(item.label)}</button>`
+        ).join("");
+      }
+      const accentBox = $("accentOptions");
+      if (accentBox) {
+        accentBox.innerHTML = APPEARANCE.accents.map(item =>
+          `<button class="palette-swatch${active.accent === item.id ? " active" : ""}" type="button" title="${esc(item.label)}" aria-label="${esc(item.label)}" data-accent-id="${item.id}" style="background:${esc(item.color)}"></button>`
+        ).join("");
+      }
+    }
+
+    function closePalette() {
+      const panel = $("palettePanel");
+      if (panel) panel.hidden = true;
+      const toggle = $("paletteToggle");
+      if (toggle) toggle.setAttribute("aria-expanded", "false");
+    }
+
+    function initAppearance() {
+      const root = document.documentElement;
+      // Honour what applyAppearance would have stored; fall back to the
+      // values the server-rendered markup already carries.
+      root.dataset.style = readStored("ag-style", APPEARANCE.styles.map(s => s.id), root.dataset.style || "console");
+      root.dataset.theme = readStored("ag-theme", APPEARANCE.themes.map(t => t.id), root.dataset.theme || "dark");
+      root.dataset.accent = readStored("ag-accent", APPEARANCE.accents.map(a => a.id), root.dataset.accent || "teal");
+      renderPalette();
+    }
+
     $("themeToggle").addEventListener("click", () => {
-      applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+      applyAppearance({ theme: currentAppearance().theme === "dark" ? "light" : "dark" });
     });
+
+    $("paletteToggle").addEventListener("click", event => {
+      event.stopPropagation();
+      const panel = $("palettePanel");
+      panel.hidden = !panel.hidden;
+      $("paletteToggle").setAttribute("aria-expanded", panel.hidden ? "false" : "true");
+    });
+
+    $("palettePanel").addEventListener("click", event => {
+      event.stopPropagation();
+      const styleButton = event.target.closest("button[data-style-id]");
+      if (styleButton) { applyAppearance({ style: styleButton.dataset.styleId }); return; }
+      const themeButton = event.target.closest("button[data-theme-id]");
+      if (themeButton) { applyAppearance({ theme: themeButton.dataset.themeId }); return; }
+      const accentButton = event.target.closest("button[data-accent-id]");
+      if (accentButton) { applyAppearance({ accent: accentButton.dataset.accentId }); }
+    });
+
+    document.addEventListener("click", closePalette);
+    document.addEventListener("keydown", event => { if (event.key === "Escape") closePalette(); });
 
     function showLogin() {
       clearInterval(state.timer);
@@ -3044,7 +3320,7 @@
       }
     });
 
-    applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+    initAppearance();
 
     (async function init() {
       renderSkeletons();

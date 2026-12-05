@@ -12,3 +12,5 @@ output/
 docker-data/
 *.pid
 web-panel-supervisor.lock
+tools/shots/
+node_modules/

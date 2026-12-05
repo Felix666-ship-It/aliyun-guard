@@ -345,5 +345,70 @@ class RenderContractExecutionTests(unittest.TestCase):
         self.assertIn("quota    : 250", result.stdout)
 
 
+class AppearanceTests(unittest.TestCase):
+    """The panel exposes style × theme × accent as独立 axes."""
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+
+    def test_all_style_and_accent_blocks_present(self):
+        css = self.html[self.html.index("<style>"):self.html.index("</style>")]
+        for needed in (
+            'html[data-style="glass"][data-theme="dark"]',
+            'html[data-style="glass"][data-theme="light"]',
+        ):
+            self.assertIn(needed, css)
+        for accent in ("teal", "emerald", "deepblue", "warmsun", "nebula", "crimson"):
+            self.assertIn('html[data-accent="{}"]'.format(accent), css)
+        self.assertIn("--brand: var(--accent)", css)
+
+    def test_palette_ui_present(self):
+        for needle in (
+            'id="paletteToggle"',
+            'id="palettePanel"',
+            'id="styleOptions"',
+            'id="themeOptions"',
+            'id="accentOptions"',
+        ):
+            self.assertIn(needle, self.html)
+
+    def test_persistence_keys(self):
+        for key in ("ag-style", "ag-theme", "ag-accent"):
+            self.assertIn('localStorage.setItem("{}"'.format(key), self.html)
+
+    def test_theme_toggle_no_longer_writes_theme_directly(self):
+        # applyTheme must route through applyAppearance so all three axes stay
+        # in sync when the toggle flips light/dark. The anti-flash inline
+        # script legitimately sets dataset.theme before the app boots, so only
+        # the main application script is inspected here.
+        self.assertIn("function applyTheme(theme) { applyAppearance({ theme }); }", self.html)
+        main_script = self.html[self.html.rindex("<script>")::]
+        self.assertNotIn("document.documentElement.dataset.theme = theme;", main_script)
+
+    def test_hardcoded_colors_moved_to_variables(self):
+        # The log view and sparkline gradient follow the active accent.
+        self.assertIn("var(--log-bg, #0b1220)", self.html)
+        self.assertIn("stop-color: var(--chart)", self.html)
+
+    def test_topbar_brand_hidden_on_desktop(self):
+        self.assertIn(".topbar .brand { display: none; }", self.html)
+
+    def test_js_appearance_contract_runs(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = ROOT / "tests" / "js" / "appearance_contract.js"
+        result = subprocess.run(
+            [node, str(script)], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        if "SKIP:" in result.stdout:
+            self.skipTest("jsdom not installed")
+        self.assertIn("ALL PASS", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

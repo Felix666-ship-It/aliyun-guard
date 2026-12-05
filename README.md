@@ -2,7 +2,7 @@
 
 ![Linux](https://img.shields.io/badge/OS-Linux-1793d1?logo=linux&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776ab?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-v1.7.1-2ea44f)
+![Version](https://img.shields.io/badge/version-v1.7.2-2ea44f)
 ![Alibaba Cloud](https://img.shields.io/badge/Alibaba%20Cloud-China%20%26%20International-ff6a00)
 ![Init](https://img.shields.io/badge/Init-systemd%20%7C%20OpenRC%20%7C%20cron-4c566a)
 ![Telegram](https://img.shields.io/badge/Telegram-Notify%20%26%20Control-26a5e4?logo=telegram&logoColor=white)
@@ -267,7 +267,7 @@ flowchart TD
 22) CDT 流量调度（分组 / DDNS / EIP）
 ```
 
-面板标题始终显示当前版本号，例如 `阿里云保活与通知 v1.7.1 - 管理面板`。发现更新时，标题下方和第 16 项会显示黄色的新版本提示；启动检查超时或 GitHub 暂时不可用不会阻塞其他管理操作，也不会自动安装更新。设置 `NO_COLOR=1` 或将输出重定向到文件时，提示会自动退回纯文本。
+面板标题始终显示当前版本号，例如 `阿里云保活与通知 v1.7.2 - 管理面板`。发现更新时，标题下方和第 16 项会显示黄色的新版本提示；启动检查超时或 GitHub 暂时不可用不会阻塞其他管理操作，也不会自动安装更新。设置 `NO_COLOR=1` 或将输出重定向到文件时，提示会自动退回纯文本。
 
 ## Telegram Bot 控制
 
@@ -320,6 +320,20 @@ Bot 使用 Telegram `getUpdates` 长轮询，同一个 Token 不应再由其他�
 - **日志**：在系统总日志与各实例独立日志之间切换，可直接启用或停用所选实例日志。
 - **设置**：修改全部检测参数、通知模式、IPv4 策略、网页用户名、密码、监听地址和端口。
 - **系统**：查看调度后端、本机 IP、访问地址和版本，重启后台服务，并检查或安装 GitHub 新版本。
+
+### 外观与主题
+
+网页面板右上角的调色板按钮可切换三组互相独立的设置，选择保存在浏览器本地，刷新后保持：
+
+| 维度 | 选项 | 说明 |
+|---|---|---|
+| 视觉风格 | 经典控制台 / 磨砂面板 | 「磨砂面板」为半透明玻璃卡片 + 扁平底色，强调色只用于边框与文字；经典控制台为深色实心卡片 |
+| 明暗 | 暗色 / 亮色 | 与风格独立，两种风格各有自己的明暗配色 |
+| 强调色 | 青碧 / 森之韵 / 深海谧 / 暖阳橘 / 紫微星 / 绯红月 | 只改变品牌色、进度条与图表曲线，不改背景 |
+
+三组设置分别写入 `localStorage` 的 `ag-style`、`ag-theme`、`ag-accent`，因此可以组合出 2 × 2 × 6 = 24 种外观。首次访问时按系统 `prefers-color-scheme` 选择明暗，风格默认「经典控制台」。
+
+新增风格只影响颜色、边框与磨砂层，布局与交互完全不变，所有页面与弹窗在两种风格下行为一致。
 
 流量折线不再只是静态图。把鼠标移到检测点上，或用键盘聚焦、在触摸屏点按，即可看到该轮的检测时间、流量、ECS 检测前后状态、实际执行动作和检测结果；没有执行开关机时明确显示“仅检测，无动作”。旧版 `state.json` 中缺少动作字段的历史样本会自动按只读旧数据兼容。
 
@@ -817,7 +831,7 @@ Docker 部署继续由 Compose 的 `restart: unless-stopped` 负责进程退出�
 
 ## 从 GitHub 更新
 
-例如当前发布版本为 `v1.7.1`。若网页更新失败，先在服务器终端执行 `sudo /opt/aliyun-guard/control.sh update` 查看具体错误；Docker 部署请在 Compose 目录执行 `docker compose up -d --build`。
+例如当前发布版本为 `v1.7.2`。若网页更新失败，先在服务器终端执行 `sudo /opt/aliyun-guard/control.sh update` 查看具体错误；Docker 部署请在 Compose 目录执行 `docker compose up -d --build`。
 
 ```sh
 aliyun-guard update
