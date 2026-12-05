@@ -930,5 +930,115 @@ class RefreshWithoutSchedulingTests(unittest.TestCase):
         self.assertEqual(account["status_dot"], "green")
 
 
+class SiteConsistencyTests(unittest.TestCase):
+    """站点与币种必须出自同一真源。
+
+    线上事故：调度面板显示「国际站 / $1.11 USD」，经典控制台同一实例显示
+    「中国站 / ¥」。原因是 accounts.site（cn/global）与 users.billing.site
+    （china/international）各写各的，谁也没镜像到对方。
+    """
+
+    CN = {
+        "enabled": True,
+        "site": "china",
+        "endpoint": "business.aliyuncs.com",
+        "region": "cn-hangzhou",
+        "currency_code": "CNY",
+        "currency_symbol": "¥",
+    }
+    INTL = {
+        "enabled": True,
+        "site": "international",
+        "endpoint": "business.ap-southeast-1.aliyuncs.com",
+        "region": "ap-southeast-1",
+        "currency_code": "USD",
+        "currency_symbol": "$",
+    }
+
+    def _config(self, region, user_site, billing, account_site):
+        config = base_config(accounts=[make_account("a", quota_gb=200, region=region)])
+        config["accounts"][0]["site"] = account_site
+        config["users"] = [{
+            "name": "A", "ak": "ak-a", "sk": "sk-a", "region": region,
+            "instance_id": "i-a", "traffic_limit_gb": 200,
+            "site": user_site, "billing": dict(billing),
+        }]
+        return config
+
+    def test_site_aliases_fold(self):
+        self.assertEqual(guard.site_key("china"), "cn")
+        self.assertEqual(guard.site_key("CN"), "cn")
+        self.assertEqual(guard.site_key("international"), "global")
+        self.assertEqual(guard.site_key("Global"), "global")
+        self.assertIsNone(guard.site_key(""))
+
+    def test_currency_follows_site(self):
+        import aliyun_rpc
+
+        self.assertEqual(aliyun_rpc.currency_for_site("cn"), "CNY")
+        self.assertEqual(aliyun_rpc.currency_for_site("china"), "CNY")
+        self.assertEqual(aliyun_rpc.currency_for_site("global"), "USD")
+        self.assertEqual(aliyun_rpc.currency_for_site("international"), "USD")
+
+    def test_hongkong_region_resolves_global(self):
+        """cn-hongkong 按国际站计费，不能因为 cn- 前缀被当成中国站。"""
+        self.assertEqual(guard.site_for_region("cn-hongkong"), "global")
+        self.assertEqual(guard.site_for_region("cn-hangzhou"), "cn")
+        self.assertEqual(guard.site_for_region("ap-southeast-1"), "global")
+
+    def test_classic_billing_wins_on_load(self):
+        """加载时以经典控制台写全的账单预设为准。
+
+        accounts.site 只是它的镜像，旧版本还在那里写死过默认值，不能反压。
+        线上那次「国际站 + $1.11 USD vs 中国站 + ¥」就是这一对字段各说各话。
+        """
+        config = self._config("cn-hongkong", None, self.CN, "global")
+        guard.sync_account_views(config, source=None)
+        self.assertEqual(config["accounts"][0]["site"], "cn")
+        self.assertEqual(config["users"][0]["billing"]["site"], "china")
+        self.assertEqual(config["users"][0]["billing"]["currency_code"], "CNY")
+
+    def test_billing_mirrors_into_account_on_load(self):
+        config = self._config("cn-hangzhou", None, self.INTL, "cn")
+        guard.sync_account_views(config, source=None)
+        self.assertEqual(config["accounts"][0]["site"], "global")
+        self.assertEqual(config["users"][0]["billing"]["currency_code"], "USD")
+
+    def test_classic_site_edit_reaches_accounts(self):
+        config = self._config("cn-hongkong", None, self.INTL, "cn")
+        guard.sync_account_views(config, source="users")
+        self.assertEqual(config["accounts"][0]["site"], "global")
+
+    def test_account_site_edit_reaches_users_billing(self):
+        config = self._config("cn-hongzhou", "global", self.INTL, "cn")
+        guard.sync_account_views(config, source="accounts")
+        self.assertEqual(config["accounts"][0]["site"], "cn")
+        billing = config["users"][0]["billing"]
+        self.assertEqual(billing["site"], "china")
+        self.assertEqual(billing["currency_code"], "CNY")
+        self.assertEqual(billing["currency_symbol"], "¥")
+
+    def test_sync_is_idempotent(self):
+        config = self._config("cn-hongkong", None, self.INTL, "global")
+        for _ in range(3):
+            guard.sync_account_views(config, source=None)
+        self.assertEqual(config["accounts"][0]["site"], "global")
+        self.assertEqual(config["users"][0]["billing"]["currency_code"], "USD")
+
+    def test_replica_fmt_cost_prints_currency_once(self):
+        js = (ROOT / "src" / "web_panel_cdt.js").read_text(encoding="utf-8")
+        start = js.index("function fmtCost")
+        end = js.index("function siteKey")
+        body = js[start:end]
+        # 返回串里已经有符号，调用方再拼币种就会出现「$1.11 USD」。
+        self.assertIn("n.toFixed(2) + (code", body)
+        self.assertNotIn('+ " " + esc(a.billing_currency', js)
+
+    def test_classic_panel_uses_single_money_formatter(self):
+        html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+        self.assertIn("const fmtMoney = (amount, currency, symbol)", html)
+        self.assertNotIn("${esc(item.bill_symbol)}${fmtNum(item.bill_amount)} ${esc(item.bill_currency", html)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1649,6 +1649,14 @@
     const esc = value => String(value ?? "").replace(/[&<>'"]/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
     const fmtDate = value => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "尚未运行";
     const fmtNum = (value, digits = 2) => value === null || value === undefined ? "--" : Number(value).toFixed(digits);
+    // 金额与币种只出现一次：识别得了币种就带符号，认不出才补币种代码。
+    const fmtMoney = (amount, currency, symbol) => {
+      if (amount === null || amount === undefined) return "--";
+      const code = String(currency || "").trim().toUpperCase();
+      const mark = String(symbol || "").trim() || (code === "CNY" ? "¥" : code === "USD" ? "$" : "");
+      const value = fmtNum(amount);
+      return mark ? `${mark}${value}` : (code ? `${value} ${code}` : value);
+    };
 
     async function api(path, options = {}) {
       const headers = { "Accept": "application/json", ...(options.headers || {}) };
@@ -1885,7 +1893,7 @@
       const status = statusInfo(item.status, item.paused);
       const percent = item.traffic_percent === null ? 0 : Math.max(0, Math.min(100, item.traffic_percent));
       const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
-      const bill = !item.billing_enabled ? "已关闭" : item.bill_amount === null ? (item.bill_error ? "查询失败" : "--") : `${esc(item.bill_symbol)}${fmtNum(item.bill_amount)} ${esc(item.bill_currency || "")}`;
+      const bill = !item.billing_enabled ? "已关闭" : item.bill_amount === null ? (item.bill_error ? "查询失败" : "--") : fmtMoney(item.bill_amount, item.bill_currency, item.bill_symbol);
       const billTitle = item.bill_checked_at ? ` title="账单数据时间：${esc(fmtDate(item.bill_checked_at))}${item.bill_from_cache ? "（缓存）" : ""}${item.bill_error ? `；${esc(item.bill_error)}` : ""}"` : "";
       const sched = item.schedule.enabled ? `${esc(item.schedule.start_time)} - ${esc(item.schedule.stop_time)}` : "已关闭";
       const next = item.schedule.next_at ? `${item.schedule.next_action === "start" ? "开机" : "关机"} ${fmtDate(item.schedule.next_at)}` : "无计划";
@@ -2969,7 +2977,7 @@
     function cdtAccountRow(account) {
       const percent = account.traffic_percent === null ? 0 : Math.max(0, Math.min(100, account.traffic_percent));
       const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
-      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : `${fmtNum(account.billing_cost)} ${esc(account.billing_currency || "")}`;
+      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : fmtMoney(account.billing_cost, account.billing_currency);
       const groups = (account.group_ids || []).join("、") || "未分组";
       const isEcs = String(account.instance_id || "").startsWith("i-");
       return `<div class="node-row" data-cdt-account="${account.id}">

@@ -26,12 +26,15 @@ global.setInterval = () => 0;
 global.clearInterval = () => {};
 global.confirm = () => true;
 
-const i = src.indexOf('function accountForm');
-const j = src.indexOf('function groupForm');
-const k = src.indexOf('function domainForm');
-
 const esc = (v) => String(v == null ? '' : v);
 const groups = () => [{ name: 'pool' }];
+// 表单构造函数会调用模块里的 helper，只有函数体被抽出来时要一并注入。
+const siteKey = (value) => {
+  const v = String(value == null ? '' : value).trim().toLowerCase();
+  if (v === 'cn' || v === 'china' || v === 'zh') return 'cn';
+  if (v === 'global' || v === 'international' || v === 'intl') return 'global';
+  return '';
+};
 
 function extract(slice, name) {
   const start = slice.indexOf('function ' + name);
@@ -47,9 +50,9 @@ const checks = [];
 const want = (label, ok) => { if (!ok) checks.push(label); };
 
 try {
-  const account = new Function('esc', 'groups', 'return (' + extract(src, 'accountForm') + ')')(esc, groups)(null);
-  const group = new Function('esc', 'groups', 'return (' + extract(src, 'groupForm') + ')')(esc, groups)(null);
-  const domain = new Function('esc', 'groups', 'return (' + extract(src, 'domainForm') + ')')(esc, groups)(null);
+  const account = new Function('esc', 'groups', 'siteKey', 'return (' + extract(src, 'accountForm') + ')')(esc, groups, siteKey)(null);
+  const group = new Function('esc', 'groups', 'siteKey', 'return (' + extract(src, 'groupForm') + ')')(esc, groups, siteKey)(null);
+  const domain = new Function('esc', 'groups', 'siteKey', 'return (' + extract(src, 'domainForm') + ')')(esc, groups, siteKey)(null);
 
   want('account save button', account.includes('data-save-account'));
   want('account 3 checkboxes', (account.match(/type="checkbox"/g) || []).length === 3);

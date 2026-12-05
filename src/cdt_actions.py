@@ -467,7 +467,9 @@ def save_account(guard, data, index=None):
         if not candidate["access_key_secret"]:
             raise CdtActionError("AccessKey Secret 不能为空")
         candidate["id"] = str(candidate.get("id") or candidate["instance_id"])
-        candidate["site"] = str(data.get("site", candidate.get("site", "global")) or "global")
+        candidate["site"] = guard.normalize_site(
+            data.get("site", candidate.get("site")), default="global"
+        )
         for field, (minimum, maximum) in EXTRA_ACCOUNT_NUMBERS.items():
             candidate[field] = _number(
                 data, field, candidate.get(field, minimum), minimum, maximum

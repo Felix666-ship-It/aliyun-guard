@@ -5763,7 +5763,10 @@ def configured_accounts(config):
                     "access_key_secret": str(user.get("sk") or ""),
                     "region": str(user.get("region") or ""),
                     "instance_id": str(user.get("instance_id") or ""),
-                    "site": "cn",
+                    "site": aliyun_guard.normalize_site(
+                        user.get("site")
+                        or aliyun_guard.site_from_billing(user.get("billing"))
+                    ),
                 }
             )
         config["accounts"] = accounts
@@ -6853,7 +6856,9 @@ def save_account(guard, data, index=None):
         if not candidate["access_key_secret"]:
             raise CdtActionError("AccessKey Secret 不能为空")
         candidate["id"] = str(candidate.get("id") or candidate["instance_id"])
-        candidate["site"] = str(data.get("site", candidate.get("site", "global")) or "global")
+        candidate["site"] = guard.normalize_site(
+            data.get("site", candidate.get("site")), default="global"
+        )
         for field, (minimum, maximum) in EXTRA_ACCOUNT_NUMBERS.items():
             candidate[field] = _number(
                 data, field, candidate.get(field, minimum), minimum, maximum
@@ -8140,8 +8145,85 @@ class RpcClient:
         return result
 
 
+SITE_KEYS = ("cn", "global")
+
+SITE_ALIASES = {
+    "cn": "cn",
+    "china": "cn",
+    "zh": "cn",
+    "global": "global",
+    "international": "global",
+    "intl": "global",
+}
+
+SITE_BILLING_PRESETS = {
+    "cn": {
+        "site": "china",
+        "endpoint": "business.aliyuncs.com",
+        "region": "cn-hangzhou",
+        "currency_code": "CNY",
+        "currency_symbol": "¥",
+    },
+    "global": {
+        "site": "international",
+        "endpoint": "business.ap-southeast-1.aliyuncs.com",
+        "region": "ap-southeast-1",
+        "currency_code": "USD",
+        "currency_symbol": "$",
+    },
+}
+
+
+def site_key(value):
+    """把任意站点写法折成 cn / global；认不出时返回 None。"""
+    return SITE_ALIASES.get(str(value or "").strip().lower())
+
+
+def normalize_site(value, default="global"):
+    key = site_key(value)
+    if key:
+        return key
+    return default if default in SITE_KEYS else "global"
+
+
+def site_from_billing(billing):
+    """账单配置里能读出的站点；自定义账单按币种反推。"""
+    if not isinstance(billing, dict):
+        return None
+    key = site_key(billing.get("site"))
+    if key:
+        return key
+    currency = str(billing.get("currency_code") or "").strip().upper()
+    if currency == "CNY":
+        return "cn"
+    if currency == "USD":
+        return "global"
+    return None
+
+
+def billing_for_site(site):
+    return dict(SITE_BILLING_PRESETS[normalize_site(site)])
+
+
+# 地域是事实，站点是可配置项。中国站地域都以 cn- 开头，但香港属国际站，
+# 所以单列出来。配置两侧冲突时用地域裁决，避免旧版本写死的默认站点压过真实值。
+GLOBAL_CN_REGIONS = ("cn-hongkong",)
+
+
+def site_for_region(region):
+    value = str(region or "").strip().lower()
+    if not value:
+        return None
+    for prefix in GLOBAL_CN_REGIONS:
+        if value == prefix or value.startswith(prefix + "-"):
+            return "global"
+    if value.startswith("cn-"):
+        return "cn"
+    return "global"
+
+
 def currency_for_site(site):
-    return "CNY" if str(site or "").strip().lower() in ("cn", "china") else "USD"
+    return "CNY" if normalize_site(site) == "cn" else "USD"
 
 
 def is_swas_instance_id(instance_id):
@@ -9855,6 +9937,12 @@ def build_instance_candidate(guard, data, existing=None):
     candidate["billing"] = _normalize_billing(
         guard, data.get("billing"), existing
     )
+    # 站点同时写顶层 site，让调度面板读到同一个值；billing.site 只作为
+    # 兼容旧配置的账单预设别名保留。
+    candidate["site"] = guard.normalize_site(
+        guard.site_from_billing(candidate["billing"])
+        or guard.site_key(existing.get("site") if isinstance(existing, dict) else None)
+    )
     candidate["schedule"] = _normalize_schedule(
         guard, data.get("schedule"), existing
     )
@@ -10812,7 +10900,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.5"
+APP_VERSION = "1.8.6"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -14209,6 +14297,14 @@ __AG_WEB_PY_EOF__
     const esc = value => String(value ?? "").replace(/[&<>'"]/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
     const fmtDate = value => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "尚未运行";
     const fmtNum = (value, digits = 2) => value === null || value === undefined ? "--" : Number(value).toFixed(digits);
+    // 金额与币种只出现一次：识别得了币种就带符号，认不出才补币种代码。
+    const fmtMoney = (amount, currency, symbol) => {
+      if (amount === null || amount === undefined) return "--";
+      const code = String(currency || "").trim().toUpperCase();
+      const mark = String(symbol || "").trim() || (code === "CNY" ? "¥" : code === "USD" ? "$" : "");
+      const value = fmtNum(amount);
+      return mark ? `${mark}${value}` : (code ? `${value} ${code}` : value);
+    };
 
     async function api(path, options = {}) {
       const headers = { "Accept": "application/json", ...(options.headers || {}) };
@@ -14445,7 +14541,7 @@ __AG_WEB_PY_EOF__
       const status = statusInfo(item.status, item.paused);
       const percent = item.traffic_percent === null ? 0 : Math.max(0, Math.min(100, item.traffic_percent));
       const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
-      const bill = !item.billing_enabled ? "已关闭" : item.bill_amount === null ? (item.bill_error ? "查询失败" : "--") : `${esc(item.bill_symbol)}${fmtNum(item.bill_amount)} ${esc(item.bill_currency || "")}`;
+      const bill = !item.billing_enabled ? "已关闭" : item.bill_amount === null ? (item.bill_error ? "查询失败" : "--") : fmtMoney(item.bill_amount, item.bill_currency, item.bill_symbol);
       const billTitle = item.bill_checked_at ? ` title="账单数据时间：${esc(fmtDate(item.bill_checked_at))}${item.bill_from_cache ? "（缓存）" : ""}${item.bill_error ? `；${esc(item.bill_error)}` : ""}"` : "";
       const sched = item.schedule.enabled ? `${esc(item.schedule.start_time)} - ${esc(item.schedule.stop_time)}` : "已关闭";
       const next = item.schedule.next_at ? `${item.schedule.next_action === "start" ? "开机" : "关机"} ${fmtDate(item.schedule.next_at)}` : "无计划";
@@ -15529,7 +15625,7 @@ __AG_WEB_PY_EOF__
     function cdtAccountRow(account) {
       const percent = account.traffic_percent === null ? 0 : Math.max(0, Math.min(100, account.traffic_percent));
       const barClass = percent >= 100 ? "danger" : percent >= 85 ? "warn" : "";
-      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : `${fmtNum(account.billing_cost)} ${esc(account.billing_currency || "")}`;
+      const bill = !account.billing_enabled ? "已关闭" : account.billing_cost === null || account.billing_cost === undefined ? "--" : fmtMoney(account.billing_cost, account.billing_currency);
       const groups = (account.group_ids || []).join("、") || "未分组";
       const isEcs = String(account.instance_id || "").startsWith("i-");
       return `<div class="node-row" data-cdt-account="${account.id}">
@@ -16675,8 +16771,22 @@ __AG_WEB_CDT_CSS_EOF__
     if (v == null || v === "") return "—";
     var n = Number(v);
     if (isNaN(n)) return "—";
-    var symbol = cur === "CNY" ? "¥" : cur === "USD" ? "$" : "";
-    return symbol + n.toFixed(2);
+    var code = String(cur || "").trim().toUpperCase();
+    var symbol = code === "CNY" ? "¥" : code === "USD" ? "$" : "";
+    // 币种只出现一次：识别得了就带符号，识别不了就带代码。调用方不再追加。
+    return symbol ? symbol + n.toFixed(2) : n.toFixed(2) + (code ? " " + code : "");
+  }
+  function siteKey(value) {
+    var v = String(value || "").trim().toLowerCase();
+    if (v === "cn" || v === "china" || v === "zh") return "cn";
+    if (v === "global" || v === "international" || v === "intl") return "global";
+    return "";
+  }
+  function siteLabel(value) {
+    var key = siteKey(value);
+    if (key === "cn") return "中国站";
+    if (key === "global") return "国际站";
+    return "—";
   }
   function maskIp(ip) {
     var s = String(ip || "").trim();
@@ -16908,7 +17018,7 @@ __AG_WEB_CDT_CSS_EOF__
     var s = summary();
     var cost = s.total_cost || {};
     var costText = Object.keys(cost).length
-      ? Object.keys(cost).map(function (c) { return fmtCost(cost[c], c) + " " + c; }).join(" / ")
+      ? Object.keys(cost).map(function (c) { return fmtCost(cost[c], c); }).join(" / ")
       : "—";
     var totalPct = s.total_quota_gb ? (s.total_used_gb / s.total_quota_gb * 100) : null;
     var sel = function (k) { return state.dashSort === k ? " selected" : ""; };
@@ -16961,9 +17071,9 @@ __AG_WEB_CDT_CSS_EOF__
       + '<div class="stat"><span>实例</span><b>' + esc(a.instance_id) + "</b></div>"
       + '<div class="stat"><span>区域</span><b>' + esc(regionWithZone(a)) + "</b></div>"
       + '<div class="stat"><span>IP</span><b>' + esc(a.public_ip || "—") + "</b></div>"
-      + '<div class="stat"><span>站点</span><b>' + (a.site === "cn" ? "中国站" : "国际站") + "</b></div>"
+      + '<div class="stat"><span>站点</span><b>' + esc(siteLabel(a.site)) + "</b></div>"
       + '<div class="stat"><span>流量</span>' + trafficCell(a) + "</div>"
-      + '<div class="stat"><span>费用</span><b>' + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</b></div>"
+      + '<div class="stat"><span>费用</span><b>' + fmtCost(a.billing_cost, a.billing_currency) + "</b></div>"
       + "</div></div></div>";
   }
 
@@ -16997,9 +17107,9 @@ __AG_WEB_CDT_CSS_EOF__
         + "<td>" + dotEl(a.status_dot, a.status_label) + "<b>" + esc(a.name) + "</b></td>"
         + "<td>" + esc(regionWithZone(a)) + "</td>"
         + "<td>" + esc(a.public_ip || "—") + "</td>"
-        + "<td>" + (a.site === "cn" ? "中国站" : "国际站") + "</td>"
+        + "<td>" + esc(siteLabel(a.site)) + "</td>"
         + '<td style="white-space:nowrap">' + trafficCell(a) + "</td>"
-        + "<td>" + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</td>"
+        + "<td>" + fmtCost(a.billing_cost, a.billing_currency) + "</td>"
         + "<td>" + (a.protection_threshold_pct || settings().protection_threshold_pct || 95) + "%</td></tr>";
     }).join("");
     return overviewCards() + head
@@ -17475,8 +17585,8 @@ __AG_WEB_CDT_CSS_EOF__
       '<div><label class="req">区域 *</label><input data-f="region" value="' + esc(a.region || "cn-hongkong") + '"></div>',
       '<div><label class="req">实例 ID *</label><input data-f="instance_id" value="' + esc(a.instance_id || "") + '"></div>',
       '<div><label class="lbl">账单站点</label><select data-f="site">',
-      '<option value="global"' + (a.site !== "cn" ? " selected" : "") + '>国际站</option>',
-      '<option value="cn"' + (a.site === "cn" ? " selected" : "") + '>中国站</option></select></div>',
+      '<option value="global"' + (siteKey(a.site) !== "cn" ? " selected" : "") + '>国际站</option>',
+      '<option value="cn"' + (siteKey(a.site) === "cn" ? " selected" : "") + '>中国站</option></select></div>',
       '<div><label class="req">AccessKey ID *</label><input data-f="access_key_id" value="" placeholder="'
         + (a.access_key_configured ? "已保存，留空不修改" : "LTAI…") + '"></div>',
       '<div><label class="req">AccessKey Secret</label><input type="password" data-f="access_key_secret" value="" placeholder="留空保留原值"></div>',
@@ -17960,6 +18070,7 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
+import aliyun_rpc
 import cdt_engine
 import cdt_panel
 import notify_templates
@@ -18057,6 +18168,20 @@ DEFAULT_BILLING = {
     "currency_code": "CNY",
     "currency_symbol": "¥",
 }
+
+# 站点在本程序里有两种叫法：调度面板用 cn/global，经典控制台的账单预设用
+# china/international。它们描述的是同一件事，混着存会让「站点」显示与账单币种
+# 对不上（国际站 + ¥，或中国站 + $）。规范定义放在 aliyun_rpc，这里是转发，
+# 保证 cdt_panel（只 import aliyun_rpc）与面板层用同一份判定。
+SITE_KEYS = aliyun_rpc.SITE_KEYS
+SITE_ALIASES = aliyun_rpc.SITE_ALIASES
+SITE_BILLING_PRESETS = aliyun_rpc.SITE_BILLING_PRESETS
+site_key = aliyun_rpc.site_key
+normalize_site = aliyun_rpc.normalize_site
+site_from_billing = aliyun_rpc.site_from_billing
+site_for_region = aliyun_rpc.site_for_region
+billing_for_site = aliyun_rpc.billing_for_site
+
 
 DEFAULT_SCHEDULE = {
     "enabled": False,
@@ -18302,7 +18427,9 @@ def sync_account_views(config, source=None):
                     "region": str(user.get("region") or ""),
                     "instance_id": instance_id,
                     "quota_gb": quota,
-                    "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                    "site": normalize_site(
+                        user.get("site") or site_from_billing(user.get("billing"))
+                    ),
                     "ddns_enabled": bool(user.get("ddns_enabled", True)),
                     "billing_enabled": bool(user.get("billing_enabled", True)),
                     "group_ids": list(user.get("group_ids") or []),
@@ -18340,6 +18467,54 @@ def sync_account_views(config, source=None):
         except (TypeError, ValueError):
             return None
 
+    def resolve_site(account, user):
+        """站点只有一个真源，谁刚被编辑就以谁为准。
+
+        经典控制台写的是 ``billing.site``（china/international），调度面板写的是
+        ``site``（cn/global）。两者都要读，否则改动一侧另一侧永远显示旧值。
+
+        加载时（source=None）以 ``users.billing.site`` 为准：经典控制台每次保存
+        都会把整套账单预设（site/endpoint/region/currency_code）写全，那是有据可查
+        的用户选择；``accounts.site`` 只是由它派生出来的镜像，旧版本还曾在这里
+        写死默认值，不能反压回去。地域只做最后兜底，因为 cn-hongkong 在中国站与
+        国际站都能买到，它不构成站点证据。
+        """
+        account_site = site_key(account.get("site")) if isinstance(account, dict) else None
+        user_site = site_key(user.get("site"))
+        user_billing_site = site_from_billing(user.get("billing"))
+        region_site = site_for_region(
+            (user.get("region") if isinstance(user, dict) else None)
+            or (account.get("region") if isinstance(account, dict) else None)
+        )
+        if source == "accounts":
+            return account_site or user_site or user_billing_site or region_site or "global"
+        if source == "users":
+            return user_billing_site or user_site or account_site or region_site or "global"
+        return (
+            user_billing_site
+            or user_site
+            or account_site
+            or region_site
+            or "global"
+        )
+
+    def apply_billing_site(row, site, override_custom=False):
+        """把规范站点同步进账单预设，让币种与站点一致。
+
+        自定义账单（site=custom、手工 endpoint）默认保留；调度面板只提供
+        cn/global 两个选项，用户在那一侧选了站点就是要放弃自定义预设。
+        """
+        billing = row.get("billing")
+        if not isinstance(billing, dict):
+            billing = dict(DEFAULT_BILLING)
+            row["billing"] = billing
+        if site_key(billing.get("site")) is None and not override_custom:
+            return
+        preset = SITE_BILLING_PRESETS[site]
+        for key in ("site", "endpoint", "region", "currency_code", "currency_symbol"):
+            billing[key] = preset[key]
+        billing.setdefault("enabled", True)
+
     rebuilt = []
     seen = set()
     for account in accounts:
@@ -18362,6 +18537,8 @@ def sync_account_views(config, source=None):
         else:
             quota_value = 200.0
 
+        site = resolve_site(account, user)
+
         row = {
             "name": pick(account, user, "name", "name") or instance_id,
             "ak": pick(account, user, "ak", "access_key_id") or "",
@@ -18372,10 +18549,12 @@ def sync_account_views(config, source=None):
             "actions_enabled": bool(user.get("actions_enabled", True)),
             "paused": bool(user.get("paused", False)),
             "instance_log_enabled": bool(user.get("instance_log_enabled", False)),
+            "site": site,
         }
-        for key in ("stop_mode", "billing", "schedule", "site"):
+        for key in ("stop_mode", "billing", "schedule"):
             if user.get(key) is not None:
                 row[key] = user[key]
+        apply_billing_site(row, site, override_custom=(source == "accounts"))
         rebuilt.append(row)
 
         # Mirror the merged result back so both stores agree after this call.
@@ -18385,8 +18564,8 @@ def sync_account_views(config, source=None):
         account["region"] = row["region"]
         account["instance_id"] = instance_id
         account["quota_gb"] = quota_value
+        account["site"] = site
         account.setdefault("id", instance_id)
-        account.setdefault("site", row.get("site") or "global")
         account.setdefault("ddns_enabled", True)
         account.setdefault("billing_enabled", True)
         account.setdefault("group_ids", [])
@@ -18407,7 +18586,9 @@ def sync_account_views(config, source=None):
                 "region": str(user.get("region") or ""),
                 "instance_id": instance_id,
                 "quota_gb": quota if quota is not None else 200.0,
-                "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                "site": normalize_site(
+                    user.get("site") or site_from_billing(user.get("billing"))
+                ),
                 "ddns_enabled": bool(user.get("ddns_enabled", True)),
                 "billing_enabled": bool(user.get("billing_enabled", True)),
                 "group_ids": list(user.get("group_ids") or []),
@@ -21501,8 +21682,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.5"
-LOCAL_RELEASE_ID = "936b160a8f91c03ed4d1de369622d05813c3add146fa6264509b825c779234f3"
+APP_VERSION = "1.8.6"
+LOCAL_RELEASE_ID = "8f8691f42a35a0219e572b7e0cf07c0e0f741b156b3d1a5587889d43d689d348"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

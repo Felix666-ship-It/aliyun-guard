@@ -336,6 +336,8 @@ class RenderContractExecutionTests(unittest.TestCase):
             cwd=str(ROOT),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -402,7 +404,7 @@ class AppearanceTests(unittest.TestCase):
             self.skipTest("node not installed")
         script = ROOT / "tests" / "js" / "appearance_contract.js"
         result = subprocess.run(
-            [node, str(script)], capture_output=True, text=True, timeout=120
+            [node, str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         if "SKIP:" in result.stdout:
@@ -451,7 +453,7 @@ class ReplicaUiTests(unittest.TestCase):
             self.skipTest("node not installed")
         script = ROOT / "tests" / "js" / "replica_syntax_check.js"
         result = subprocess.run(
-            [node, str(script)], capture_output=True, text=True, timeout=60
+            [node, str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SYNTAX OK", result.stdout)
@@ -466,7 +468,7 @@ class ReplicaUiTests(unittest.TestCase):
             self.skipTest("node not installed")
         script = ROOT / "tests" / "js" / "replica_form_check.js"
         result = subprocess.run(
-            [node, str(script)], capture_output=True, text=True, timeout=60
+            [node, str(script)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("FORMS OK", result.stdout)

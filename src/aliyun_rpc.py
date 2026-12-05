@@ -457,8 +457,85 @@ class RpcClient:
         return result
 
 
+SITE_KEYS = ("cn", "global")
+
+SITE_ALIASES = {
+    "cn": "cn",
+    "china": "cn",
+    "zh": "cn",
+    "global": "global",
+    "international": "global",
+    "intl": "global",
+}
+
+SITE_BILLING_PRESETS = {
+    "cn": {
+        "site": "china",
+        "endpoint": "business.aliyuncs.com",
+        "region": "cn-hangzhou",
+        "currency_code": "CNY",
+        "currency_symbol": "¥",
+    },
+    "global": {
+        "site": "international",
+        "endpoint": "business.ap-southeast-1.aliyuncs.com",
+        "region": "ap-southeast-1",
+        "currency_code": "USD",
+        "currency_symbol": "$",
+    },
+}
+
+
+def site_key(value):
+    """把任意站点写法折成 cn / global；认不出时返回 None。"""
+    return SITE_ALIASES.get(str(value or "").strip().lower())
+
+
+def normalize_site(value, default="global"):
+    key = site_key(value)
+    if key:
+        return key
+    return default if default in SITE_KEYS else "global"
+
+
+def site_from_billing(billing):
+    """账单配置里能读出的站点；自定义账单按币种反推。"""
+    if not isinstance(billing, dict):
+        return None
+    key = site_key(billing.get("site"))
+    if key:
+        return key
+    currency = str(billing.get("currency_code") or "").strip().upper()
+    if currency == "CNY":
+        return "cn"
+    if currency == "USD":
+        return "global"
+    return None
+
+
+def billing_for_site(site):
+    return dict(SITE_BILLING_PRESETS[normalize_site(site)])
+
+
+# 地域是事实，站点是可配置项。中国站地域都以 cn- 开头，但香港属国际站，
+# 所以单列出来。配置两侧冲突时用地域裁决，避免旧版本写死的默认站点压过真实值。
+GLOBAL_CN_REGIONS = ("cn-hongkong",)
+
+
+def site_for_region(region):
+    value = str(region or "").strip().lower()
+    if not value:
+        return None
+    for prefix in GLOBAL_CN_REGIONS:
+        if value == prefix or value.startswith(prefix + "-"):
+            return "global"
+    if value.startswith("cn-"):
+        return "cn"
+    return "global"
+
+
 def currency_for_site(site):
-    return "CNY" if str(site or "").strip().lower() in ("cn", "china") else "USD"
+    return "CNY" if normalize_site(site) == "cn" else "USD"
 
 
 def is_swas_instance_id(instance_id):

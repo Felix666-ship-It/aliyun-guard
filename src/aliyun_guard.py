@@ -29,6 +29,7 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
+import aliyun_rpc
 import cdt_engine
 import cdt_panel
 import notify_templates
@@ -126,6 +127,20 @@ DEFAULT_BILLING = {
     "currency_code": "CNY",
     "currency_symbol": "¥",
 }
+
+# 站点在本程序里有两种叫法：调度面板用 cn/global，经典控制台的账单预设用
+# china/international。它们描述的是同一件事，混着存会让「站点」显示与账单币种
+# 对不上（国际站 + ¥，或中国站 + $）。规范定义放在 aliyun_rpc，这里是转发，
+# 保证 cdt_panel（只 import aliyun_rpc）与面板层用同一份判定。
+SITE_KEYS = aliyun_rpc.SITE_KEYS
+SITE_ALIASES = aliyun_rpc.SITE_ALIASES
+SITE_BILLING_PRESETS = aliyun_rpc.SITE_BILLING_PRESETS
+site_key = aliyun_rpc.site_key
+normalize_site = aliyun_rpc.normalize_site
+site_from_billing = aliyun_rpc.site_from_billing
+site_for_region = aliyun_rpc.site_for_region
+billing_for_site = aliyun_rpc.billing_for_site
+
 
 DEFAULT_SCHEDULE = {
     "enabled": False,
@@ -371,7 +386,9 @@ def sync_account_views(config, source=None):
                     "region": str(user.get("region") or ""),
                     "instance_id": instance_id,
                     "quota_gb": quota,
-                    "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                    "site": normalize_site(
+                        user.get("site") or site_from_billing(user.get("billing"))
+                    ),
                     "ddns_enabled": bool(user.get("ddns_enabled", True)),
                     "billing_enabled": bool(user.get("billing_enabled", True)),
                     "group_ids": list(user.get("group_ids") or []),
@@ -409,6 +426,54 @@ def sync_account_views(config, source=None):
         except (TypeError, ValueError):
             return None
 
+    def resolve_site(account, user):
+        """站点只有一个真源，谁刚被编辑就以谁为准。
+
+        经典控制台写的是 ``billing.site``（china/international），调度面板写的是
+        ``site``（cn/global）。两者都要读，否则改动一侧另一侧永远显示旧值。
+
+        加载时（source=None）以 ``users.billing.site`` 为准：经典控制台每次保存
+        都会把整套账单预设（site/endpoint/region/currency_code）写全，那是有据可查
+        的用户选择；``accounts.site`` 只是由它派生出来的镜像，旧版本还曾在这里
+        写死默认值，不能反压回去。地域只做最后兜底，因为 cn-hongkong 在中国站与
+        国际站都能买到，它不构成站点证据。
+        """
+        account_site = site_key(account.get("site")) if isinstance(account, dict) else None
+        user_site = site_key(user.get("site"))
+        user_billing_site = site_from_billing(user.get("billing"))
+        region_site = site_for_region(
+            (user.get("region") if isinstance(user, dict) else None)
+            or (account.get("region") if isinstance(account, dict) else None)
+        )
+        if source == "accounts":
+            return account_site or user_site or user_billing_site or region_site or "global"
+        if source == "users":
+            return user_billing_site or user_site or account_site or region_site or "global"
+        return (
+            user_billing_site
+            or user_site
+            or account_site
+            or region_site
+            or "global"
+        )
+
+    def apply_billing_site(row, site, override_custom=False):
+        """把规范站点同步进账单预设，让币种与站点一致。
+
+        自定义账单（site=custom、手工 endpoint）默认保留；调度面板只提供
+        cn/global 两个选项，用户在那一侧选了站点就是要放弃自定义预设。
+        """
+        billing = row.get("billing")
+        if not isinstance(billing, dict):
+            billing = dict(DEFAULT_BILLING)
+            row["billing"] = billing
+        if site_key(billing.get("site")) is None and not override_custom:
+            return
+        preset = SITE_BILLING_PRESETS[site]
+        for key in ("site", "endpoint", "region", "currency_code", "currency_symbol"):
+            billing[key] = preset[key]
+        billing.setdefault("enabled", True)
+
     rebuilt = []
     seen = set()
     for account in accounts:
@@ -431,6 +496,8 @@ def sync_account_views(config, source=None):
         else:
             quota_value = 200.0
 
+        site = resolve_site(account, user)
+
         row = {
             "name": pick(account, user, "name", "name") or instance_id,
             "ak": pick(account, user, "ak", "access_key_id") or "",
@@ -441,10 +508,12 @@ def sync_account_views(config, source=None):
             "actions_enabled": bool(user.get("actions_enabled", True)),
             "paused": bool(user.get("paused", False)),
             "instance_log_enabled": bool(user.get("instance_log_enabled", False)),
+            "site": site,
         }
-        for key in ("stop_mode", "billing", "schedule", "site"):
+        for key in ("stop_mode", "billing", "schedule"):
             if user.get(key) is not None:
                 row[key] = user[key]
+        apply_billing_site(row, site, override_custom=(source == "accounts"))
         rebuilt.append(row)
 
         # Mirror the merged result back so both stores agree after this call.
@@ -454,8 +523,8 @@ def sync_account_views(config, source=None):
         account["region"] = row["region"]
         account["instance_id"] = instance_id
         account["quota_gb"] = quota_value
+        account["site"] = site
         account.setdefault("id", instance_id)
-        account.setdefault("site", row.get("site") or "global")
         account.setdefault("ddns_enabled", True)
         account.setdefault("billing_enabled", True)
         account.setdefault("group_ids", [])
@@ -476,7 +545,9 @@ def sync_account_views(config, source=None):
                 "region": str(user.get("region") or ""),
                 "instance_id": instance_id,
                 "quota_gb": quota if quota is not None else 200.0,
-                "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                "site": normalize_site(
+                    user.get("site") or site_from_billing(user.get("billing"))
+                ),
                 "ddns_enabled": bool(user.get("ddns_enabled", True)),
                 "billing_enabled": bool(user.get("billing_enabled", True)),
                 "group_ids": list(user.get("group_ids") or []),

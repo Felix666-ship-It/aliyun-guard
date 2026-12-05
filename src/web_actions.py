@@ -761,6 +761,12 @@ def build_instance_candidate(guard, data, existing=None):
     candidate["billing"] = _normalize_billing(
         guard, data.get("billing"), existing
     )
+    # 站点同时写顶层 site，让调度面板读到同一个值；billing.site 只作为
+    # 兼容旧配置的账单预设别名保留。
+    candidate["site"] = guard.normalize_site(
+        guard.site_from_billing(candidate["billing"])
+        or guard.site_key(existing.get("site") if isinstance(existing, dict) else None)
+    )
     candidate["schedule"] = _normalize_schedule(
         guard, data.get("schedule"), existing
     )

@@ -67,8 +67,22 @@
     if (v == null || v === "") return "—";
     var n = Number(v);
     if (isNaN(n)) return "—";
-    var symbol = cur === "CNY" ? "¥" : cur === "USD" ? "$" : "";
-    return symbol + n.toFixed(2);
+    var code = String(cur || "").trim().toUpperCase();
+    var symbol = code === "CNY" ? "¥" : code === "USD" ? "$" : "";
+    // 币种只出现一次：识别得了就带符号，识别不了就带代码。调用方不再追加。
+    return symbol ? symbol + n.toFixed(2) : n.toFixed(2) + (code ? " " + code : "");
+  }
+  function siteKey(value) {
+    var v = String(value || "").trim().toLowerCase();
+    if (v === "cn" || v === "china" || v === "zh") return "cn";
+    if (v === "global" || v === "international" || v === "intl") return "global";
+    return "";
+  }
+  function siteLabel(value) {
+    var key = siteKey(value);
+    if (key === "cn") return "中国站";
+    if (key === "global") return "国际站";
+    return "—";
   }
   function maskIp(ip) {
     var s = String(ip || "").trim();
@@ -300,7 +314,7 @@
     var s = summary();
     var cost = s.total_cost || {};
     var costText = Object.keys(cost).length
-      ? Object.keys(cost).map(function (c) { return fmtCost(cost[c], c) + " " + c; }).join(" / ")
+      ? Object.keys(cost).map(function (c) { return fmtCost(cost[c], c); }).join(" / ")
       : "—";
     var totalPct = s.total_quota_gb ? (s.total_used_gb / s.total_quota_gb * 100) : null;
     var sel = function (k) { return state.dashSort === k ? " selected" : ""; };
@@ -353,9 +367,9 @@
       + '<div class="stat"><span>实例</span><b>' + esc(a.instance_id) + "</b></div>"
       + '<div class="stat"><span>区域</span><b>' + esc(regionWithZone(a)) + "</b></div>"
       + '<div class="stat"><span>IP</span><b>' + esc(a.public_ip || "—") + "</b></div>"
-      + '<div class="stat"><span>站点</span><b>' + (a.site === "cn" ? "中国站" : "国际站") + "</b></div>"
+      + '<div class="stat"><span>站点</span><b>' + esc(siteLabel(a.site)) + "</b></div>"
       + '<div class="stat"><span>流量</span>' + trafficCell(a) + "</div>"
-      + '<div class="stat"><span>费用</span><b>' + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</b></div>"
+      + '<div class="stat"><span>费用</span><b>' + fmtCost(a.billing_cost, a.billing_currency) + "</b></div>"
       + "</div></div></div>";
   }
 
@@ -389,9 +403,9 @@
         + "<td>" + dotEl(a.status_dot, a.status_label) + "<b>" + esc(a.name) + "</b></td>"
         + "<td>" + esc(regionWithZone(a)) + "</td>"
         + "<td>" + esc(a.public_ip || "—") + "</td>"
-        + "<td>" + (a.site === "cn" ? "中国站" : "国际站") + "</td>"
+        + "<td>" + esc(siteLabel(a.site)) + "</td>"
         + '<td style="white-space:nowrap">' + trafficCell(a) + "</td>"
-        + "<td>" + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</td>"
+        + "<td>" + fmtCost(a.billing_cost, a.billing_currency) + "</td>"
         + "<td>" + (a.protection_threshold_pct || settings().protection_threshold_pct || 95) + "%</td></tr>";
     }).join("");
     return overviewCards() + head
@@ -867,8 +881,8 @@
       '<div><label class="req">区域 *</label><input data-f="region" value="' + esc(a.region || "cn-hongkong") + '"></div>',
       '<div><label class="req">实例 ID *</label><input data-f="instance_id" value="' + esc(a.instance_id || "") + '"></div>',
       '<div><label class="lbl">账单站点</label><select data-f="site">',
-      '<option value="global"' + (a.site !== "cn" ? " selected" : "") + '>国际站</option>',
-      '<option value="cn"' + (a.site === "cn" ? " selected" : "") + '>中国站</option></select></div>',
+      '<option value="global"' + (siteKey(a.site) !== "cn" ? " selected" : "") + '>国际站</option>',
+      '<option value="cn"' + (siteKey(a.site) === "cn" ? " selected" : "") + '>中国站</option></select></div>',
       '<div><label class="req">AccessKey ID *</label><input data-f="access_key_id" value="" placeholder="'
         + (a.access_key_configured ? "已保存，留空不修改" : "LTAI…") + '"></div>',
       '<div><label class="req">AccessKey Secret</label><input type="password" data-f="access_key_secret" value="" placeholder="留空保留原值"></div>',

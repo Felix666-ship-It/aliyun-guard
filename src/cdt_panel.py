@@ -71,7 +71,10 @@ def configured_accounts(config):
                     "access_key_secret": str(user.get("sk") or ""),
                     "region": str(user.get("region") or ""),
                     "instance_id": str(user.get("instance_id") or ""),
-                    "site": "cn",
+                    "site": aliyun_guard.normalize_site(
+                        user.get("site")
+                        or aliyun_guard.site_from_billing(user.get("billing"))
+                    ),
                 }
             )
         config["accounts"] = accounts
