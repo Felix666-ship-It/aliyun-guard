@@ -97,15 +97,24 @@ def account_view(account, cdt):
 # ---------------------------------------------------------------------------
 
 
-def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=None):
+def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=None,
+                     native_site_cache=None):
     """Refresh traffic / status / IP / billing for every account.
 
     Returns ``{"updated": int, "errors": [str], "billing_errors": [str]}``.
     Errors are per account and never abort the whole refresh.
+
+    ``native_site_cache`` maps a credential key to ``(site, currency)`` as
+    reported by 阿里云, so a config whose stored site drifted from the real
+    account gets corrected on the next refresh instead of displaying a
+    mismatched currency forever.
     """
     accounts = configured_accounts(config)
     now = now or _now()
     report = {"updated": 0, "errors": [], "billing_errors": []}
+
+    if native_site_cache is None:
+        native_site_cache = {}
 
     traffic_cache = {}
     status_cache = {}
@@ -142,17 +151,32 @@ def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=No
         status_cache.setdefault(status_key, []).append(account)
         report["updated"] += 1
 
+        # --- 站点校准 ---
+        # QueryAccountBalance 只在该账号所属站点的域名下成功，跨站返回
+        # AuthSiteFail，所以它比任何本地默认值都可靠。这一步与账单开关无关：
+        # 关掉账单只表示不看费用，不表示站点可以继续显示错的。
+        if key not in native_site_cache:
+            try:
+                native_site_cache[key] = client.native_site()
+            except Exception:
+                native_site_cache[key] = (None, None)
+        claimed_site, native_currency = native_site_cache.get(key, (None, None))
+        if claimed_site:
+            account["site"] = claimed_site
+        native_currency = native_currency or aliyun_rpc.currency_for_site(account.get("site"))
+
         # --- billing ---
         if not cdt_engine.to_bool(account.get("billing_enabled"), True):
             account["billing"] = None
             continue
-        bill_key = "{}|{}".format(key, aliyun_rpc.currency_for_site(account.get("site")))
+        currency = native_currency
+        bill_key = "{}|{}".format(key, currency)
         cached = (billing_cache or {}).get(bill_key)
         if cached and _cache_fresh(cached, now):
             account["billing"] = dict(cached.get("value") or {})
             continue
         try:
-            value = client.billing(currency=aliyun_rpc.currency_for_site(account.get("site")))
+            value = client.billing(currency=currency)
         except Exception as exc:
             account["billing"] = _previous_billing(account)
             report["billing_errors"].append(
@@ -510,8 +534,14 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
 
     # A dry run still has to read traffic/status to build a meaningful plan;
     # what it must not do is persist anything or touch the cloud's state.
+    native_site_cache = {}
     refresh = refresh_accounts(
-        config, opener=opener, sleep=sleep, now=now, billing_cache=billing_cache
+        config,
+        opener=opener,
+        sleep=sleep,
+        now=now,
+        billing_cache=billing_cache,
+        native_site_cache=native_site_cache,
     )
     if isinstance(state, dict):
         cdt_state = state.setdefault("cdt", {})
@@ -519,6 +549,12 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
             cdt_state["billing"] = billing_cache
             cdt_state["last_refresh_at"] = now.isoformat(timespec="seconds")
             cdt_state["refresh_errors"] = list(refresh["errors"])
+            if not dry_run:
+                cdt_state["native_site"] = {
+                    key: {"site": site, "currency": currency}
+                    for key, (site, currency) in native_site_cache.items()
+                    if site or currency
+                }
 
     if not cdt.get("enabled"):
         return {

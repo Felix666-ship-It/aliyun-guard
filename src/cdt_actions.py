@@ -167,7 +167,7 @@ def account_public(account, cdt):
         "name": str(account.get("name") or ""),
         "region": str(account.get("region") or ""),
         "instance_id": str(account.get("instance_id") or ""),
-        "site": str(account.get("site") or "global"),
+        "site": aliyun_rpc.normalize_site(account.get("site")),
         "quota_gb": quota,
         "priority": int(account.get("priority") or 0),
         "group_ids": [str(item) for item in account.get("group_ids") or []],

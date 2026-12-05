@@ -335,7 +335,7 @@ def load_config():
     return config
 
 
-def sync_account_views(config, source=None):
+def sync_account_views(config, source=None, override_custom=None):
     """Keep ``accounts`` and ``users`` describing the same instances.
 
     The scheduling panel edits ``accounts``; the classic console, the daemon
@@ -347,6 +347,11 @@ def sync_account_views(config, source=None):
     scheduling panel). ``None`` means load time: no side is authoritative, so
     each field is taken from whichever side actually holds a value and stored
     values are never replaced by stale defaults.
+
+    ``override_custom`` decides whether a 账单站点 saved as "custom" may be
+    replaced by the cn/global preset. It defaults to True when the scheduling
+    panel saves (that panel only offers the two presets) and False otherwise,
+    so the site-calibration path never clobbers a hand-configured endpoint.
 
     Shared fields map 1:1: name/ak/sk/region/instance_id and
     ``quota_gb`` <-> ``traffic_limit_gb``. Fields that only the classic console
@@ -513,7 +518,11 @@ def sync_account_views(config, source=None):
         for key in ("stop_mode", "billing", "schedule"):
             if user.get(key) is not None:
                 row[key] = user[key]
-        apply_billing_site(row, site, override_custom=(source == "accounts"))
+        if override_custom is None:
+            allow_custom_override = source == "accounts"
+        else:
+            allow_custom_override = bool(override_custom)
+        apply_billing_site(row, site, override_custom=allow_custom_override)
         rebuilt.append(row)
 
         # Mirror the merged result back so both stores agree after this call.
@@ -2913,6 +2922,67 @@ def cdt_configured(config):
         return False
 
 
+def reconcile_account_sites(config, state):
+    """用阿里云自报的站点纠正配置，返回是否有改动。
+
+    账号属于中国站还是国际站，阿里云自己最清楚：QueryAccountBalance 只在该
+    账号所属站点的域名下成功，跨站返回 AuthSiteFail。旧版本给实例写死过默认
+    站点，于是出现「国际站 / $1.11 USD」配一个中国站 CNY 账户的显示。
+
+    每轮刷新都会把实测结果记进 state["cdt"]["native_site"]，这里把它落回配置，
+    让下一轮 load_config 的合并不会再被旧值覆盖。
+    """
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        return False
+    cdt_state = state.get("cdt") if isinstance(state, dict) else None
+    native = cdt_state.get("native_site") if isinstance(cdt_state, dict) else None
+    if not isinstance(native, dict) or not native:
+        return False
+    by_instance = {}
+    for user in config.get("users") or []:
+        if isinstance(user, dict):
+            key = str(user.get("instance_id") or "").strip()
+            if key:
+                by_instance[key] = user
+    changed = False
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        instance_id = str(account.get("instance_id") or "").strip()
+        key = cdt_panel._credential_key(account)
+        entry = native.get(key)
+        if not instance_id or not isinstance(entry, dict):
+            continue
+        site = site_key(entry.get("site"))
+        if not site:
+            continue
+        if site_key(account.get("site")) != site:
+            account["site"] = site
+            changed = True
+        user = by_instance.get(instance_id)
+        if not isinstance(user, dict):
+            continue
+        # users 侧的顶层 site 也必须跟上：刷新阶段只改了 accounts，若这里不补，
+        # 下一次 load_config 的合并会拿旧的 users.site 把 accounts 改回去。
+        if site_key(user.get("site")) != site:
+            user["site"] = site
+            changed = True
+        billing = user.get("billing")
+        if not isinstance(billing, dict):
+            billing = dict(DEFAULT_BILLING)
+            user["billing"] = billing
+        # 只改预设账单；自定义端点（site=custom）保留，避免覆盖手工配置。
+        if site_key(billing.get("site")) is None:
+            continue
+        preset = SITE_BILLING_PRESETS[site]
+        for field in ("site", "endpoint", "region", "currency_code", "currency_symbol"):
+            if billing.get(field) != preset[field]:
+                billing[field] = preset[field]
+                changed = True
+    return changed
+
+
 def cdt_event_notifier(config):
     """Build the ``notify(event, title, body)`` callback used by the engine."""
     telegram = config.get("telegram", {})
@@ -3004,6 +3074,11 @@ def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_eve
             current["accounts"] = config.get("accounts", current.get("accounts", []))
             current["groups"] = config.get("groups", current.get("groups", []))
             current["domains"] = config.get("domains", current.get("domains", []))
+            # 刷新实测出的真实站点要落回配置，否则下一轮合并又读回旧值。
+            # 纠正后以 accounts 为准重同步：刚写入的 site 才是实测事实，不能让
+            # billing 里的旧预设反过来把它改回去。
+            if reconcile_account_sites(current, state):
+                sync_account_views(current, source="accounts", override_custom=False)
             # Only a real scheduling pass stamps the plan time; a refresh-only
             # round (scheduling disabled) must not look like it planned.
             if result and result.get("enabled"):

@@ -74,6 +74,9 @@ class FakeCloud:
     ``traffic`` overrides every row when a test needs to move the value."""
 
     traffic = None
+    # (site, currency) that 阿里云 reports for this credential; None mirrors an
+    # account too restricted to answer QueryAccountBalance.
+    native = (None, None)
 
     def __init__(self, account_row):
         self.account = account_row
@@ -93,6 +96,9 @@ class FakeCloud:
 
     def billing(self, currency="USD"):
         return {"cost": 0.0, "currency": currency, "balance": 0.0}
+
+    def native_site(self):
+        return FakeCloud.native
 
 
 class TimeModeTests(unittest.TestCase):
@@ -1033,6 +1039,88 @@ class SiteConsistencyTests(unittest.TestCase):
         # 返回串里已经有符号，调用方再拼币种就会出现「$1.11 USD」。
         self.assertIn("n.toFixed(2) + (code", body)
         self.assertNotIn('+ " " + esc(a.billing_currency', js)
+
+    def test_native_site_overrides_stale_config(self):
+        """阿里云自报的站点要纠正配置里的旧值。
+
+        线上：香港实例被旧版本写成 global，实际账户走中国站域名才通得过鉴权，
+        余额币种 CNY。刷新一轮后配置必须变成中国站，而不是继续显示国际站。
+        """
+        config = self._config("cn-hongkong", None, self.INTL, "global")
+        old = FakeCloud.native
+        FakeCloud.native = ("cn", "CNY")
+        try:
+            with ConfigSandbox(config) as box:
+                with mock.patch.object(cdt_panel, "client_for",
+                                       lambda row, **kw: FakeCloud(row)):
+                    guard.run_cdt_round(force=True, notify_events=False)
+                stored = box.load()
+        finally:
+            FakeCloud.native = old
+        account = stored["accounts"][0]
+        self.assertEqual(account["site"], "cn")
+        billing = stored["users"][0]["billing"]
+        self.assertEqual(billing["site"], "china")
+        self.assertEqual(billing["currency_code"], "CNY")
+        self.assertEqual(billing["currency_symbol"], "¥")
+
+    def test_native_site_unknown_leaves_config_alone(self):
+        config = self._config("cn-hongkong", None, self.INTL, "global")
+        old = FakeCloud.native
+        FakeCloud.native = (None, None)
+        try:
+            with ConfigSandbox(config) as box:
+                with mock.patch.object(cdt_panel, "client_for",
+                                       lambda row, **kw: FakeCloud(row)):
+                    guard.run_cdt_round(force=True, notify_events=False)
+                stored = box.load()
+        finally:
+            FakeCloud.native = old
+        self.assertEqual(stored["accounts"][0]["site"], "global")
+        self.assertEqual(stored["users"][0]["billing"]["currency_code"], "USD")
+
+    def test_native_site_keeps_custom_billing_endpoint(self):
+        """自定义账单端点不能被站点纠正覆盖。"""
+        billing = {"enabled": True, "site": "custom",
+                   "endpoint": "business.example.com", "region": "cn-hangzhou",
+                   "currency_code": "USD", "currency_symbol": "$"}
+        config = self._config("cn-hongkong", None, billing, "global")
+        old = FakeCloud.native
+        FakeCloud.native = ("cn", "CNY")
+        try:
+            with ConfigSandbox(config) as box:
+                with mock.patch.object(cdt_panel, "client_for",
+                                       lambda row, **kw: FakeCloud(row)):
+                    guard.run_cdt_round(force=True, notify_events=False)
+                stored = box.load()
+        finally:
+            FakeCloud.native = old
+        self.assertEqual(stored["accounts"][0]["site"], "cn")
+        kept = stored["users"][0]["billing"]
+        self.assertEqual(kept["site"], "custom")
+        self.assertEqual(kept["endpoint"], "business.example.com")
+
+    def test_native_site_resolver_prefers_native_domain(self):
+        import aliyun_rpc
+
+        answers = {}
+
+        class Stub(aliyun_rpc.RpcClient):
+            def __init__(self):  # noqa: D401 - 不连接网络
+                pass
+
+            def call(self, domain, version, action, params, region=""):
+                if domain in answers:
+                    return {"Data": {"Currency": answers[domain]}}
+                raise aliyun_rpc.AliyunRpcError("AuthSiteFail: auth site failed")
+
+        answers[aliyun_rpc.BSS_DOMAIN] = "CNY"
+        self.assertEqual(Stub().native_site(), ("cn", "CNY"))
+        answers.clear()
+        answers[aliyun_rpc.BSS_DOMAIN_INTL] = "USD"
+        self.assertEqual(Stub().native_site(), ("global", "USD"))
+        answers.clear()
+        self.assertEqual(Stub().native_site(), (None, None))
 
     def test_classic_panel_uses_single_money_formatter(self):
         html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")

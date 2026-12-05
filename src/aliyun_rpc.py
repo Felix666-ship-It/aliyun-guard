@@ -393,6 +393,31 @@ class RpcClient:
 
     # ---- BSS billing ----
 
+    def native_site(self):
+        """账号实际所属站点，由阿里云自己回答。
+
+        ``QueryAccountBalance`` 只在该账号所属站点的域名下成功，跨站返回
+        ``AuthSiteFail: auth site failed``。这比任何本地默认值可靠：旧版本给
+        香港实例写死过 global，结果「国际站 / $」与真实的中国站 CNY 账户不符。
+        返回 (site, currency)；两个域名都失败时返回 (None, None)。
+        """
+        for domain, site, currency in (
+            (BSS_DOMAIN, "cn", "CNY"),
+            (BSS_DOMAIN_INTL, "global", "USD"),
+        ):
+            try:
+                data = self.call(domain, BSS_VERSION, "QueryAccountBalance", {}, region="")
+            except AliyunRpcError:
+                continue
+            payload = (data or {}).get("Data")
+            if not isinstance(payload, dict):
+                continue
+            native = str(payload.get("Currency") or "").strip().upper()
+            if native in ("CNY", "USD"):
+                currency = native
+            return site, currency
+        return None, None
+
     def billing(self, currency="USD", cycle=None):
         cycle = cycle or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m")
         domains = [BSS_DOMAIN_INTL, BSS_DOMAIN]
@@ -499,12 +524,19 @@ def normalize_site(value, default="global"):
 
 
 def site_from_billing(billing):
-    """账单配置里能读出的站点；自定义账单按币种反推。"""
+    """账单配置里能读出的站点。
+
+    ``site="custom"`` 表示用户自己配了端点（可能是任意区域/币种），它不携带
+    站点信息，直接返回 None —— 否则反推出来的币种会反过来改写实例的真实站点。
+    """
     if not isinstance(billing, dict):
         return None
-    key = site_key(billing.get("site"))
+    raw_site = str(billing.get("site") or "").strip().lower()
+    key = site_key(raw_site)
     if key:
         return key
+    if raw_site == "custom":
+        return None
     currency = str(billing.get("currency_code") or "").strip().upper()
     if currency == "CNY":
         return "cn"

@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        APP_VERSION: "1.8.5"
-    image: aliyun-guard:1.8.5
+        APP_VERSION: "1.8.6"
+    image: aliyun-guard:1.8.6
     container_name: aliyun-guard
     restart: unless-stopped
     environment:

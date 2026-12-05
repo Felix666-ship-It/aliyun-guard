@@ -5789,15 +5789,24 @@ def account_view(account, cdt):
 # ---------------------------------------------------------------------------
 
 
-def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=None):
+def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=None,
+                     native_site_cache=None):
     """Refresh traffic / status / IP / billing for every account.
 
     Returns ``{"updated": int, "errors": [str], "billing_errors": [str]}``.
     Errors are per account and never abort the whole refresh.
+
+    ``native_site_cache`` maps a credential key to ``(site, currency)`` as
+    reported by 阿里云, so a config whose stored site drifted from the real
+    account gets corrected on the next refresh instead of displaying a
+    mismatched currency forever.
     """
     accounts = configured_accounts(config)
     now = now or _now()
     report = {"updated": 0, "errors": [], "billing_errors": []}
+
+    if native_site_cache is None:
+        native_site_cache = {}
 
     traffic_cache = {}
     status_cache = {}
@@ -5834,17 +5843,32 @@ def refresh_accounts(config, opener=None, sleep=None, now=None, billing_cache=No
         status_cache.setdefault(status_key, []).append(account)
         report["updated"] += 1
 
+        # --- 站点校准 ---
+        # QueryAccountBalance 只在该账号所属站点的域名下成功，跨站返回
+        # AuthSiteFail，所以它比任何本地默认值都可靠。这一步与账单开关无关：
+        # 关掉账单只表示不看费用，不表示站点可以继续显示错的。
+        if key not in native_site_cache:
+            try:
+                native_site_cache[key] = client.native_site()
+            except Exception:
+                native_site_cache[key] = (None, None)
+        claimed_site, native_currency = native_site_cache.get(key, (None, None))
+        if claimed_site:
+            account["site"] = claimed_site
+        native_currency = native_currency or aliyun_rpc.currency_for_site(account.get("site"))
+
         # --- billing ---
         if not cdt_engine.to_bool(account.get("billing_enabled"), True):
             account["billing"] = None
             continue
-        bill_key = "{}|{}".format(key, aliyun_rpc.currency_for_site(account.get("site")))
+        currency = native_currency
+        bill_key = "{}|{}".format(key, currency)
         cached = (billing_cache or {}).get(bill_key)
         if cached and _cache_fresh(cached, now):
             account["billing"] = dict(cached.get("value") or {})
             continue
         try:
-            value = client.billing(currency=aliyun_rpc.currency_for_site(account.get("site")))
+            value = client.billing(currency=currency)
         except Exception as exc:
             account["billing"] = _previous_billing(account)
             report["billing_errors"].append(
@@ -6202,8 +6226,14 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
 
     # A dry run still has to read traffic/status to build a meaningful plan;
     # what it must not do is persist anything or touch the cloud's state.
+    native_site_cache = {}
     refresh = refresh_accounts(
-        config, opener=opener, sleep=sleep, now=now, billing_cache=billing_cache
+        config,
+        opener=opener,
+        sleep=sleep,
+        now=now,
+        billing_cache=billing_cache,
+        native_site_cache=native_site_cache,
     )
     if isinstance(state, dict):
         cdt_state = state.setdefault("cdt", {})
@@ -6211,6 +6241,12 @@ def run_round(config, state, now=None, opener=None, sleep=None, notify=None, dry
             cdt_state["billing"] = billing_cache
             cdt_state["last_refresh_at"] = now.isoformat(timespec="seconds")
             cdt_state["refresh_errors"] = list(refresh["errors"])
+            if not dry_run:
+                cdt_state["native_site"] = {
+                    key: {"site": site, "currency": currency}
+                    for key, (site, currency) in native_site_cache.items()
+                    if site or currency
+                }
 
     if not cdt.get("enabled"):
         return {
@@ -6556,7 +6592,7 @@ def account_public(account, cdt):
         "name": str(account.get("name") or ""),
         "region": str(account.get("region") or ""),
         "instance_id": str(account.get("instance_id") or ""),
-        "site": str(account.get("site") or "global"),
+        "site": aliyun_rpc.normalize_site(account.get("site")),
         "quota_gb": quota,
         "priority": int(account.get("priority") or 0),
         "group_ids": [str(item) for item in account.get("group_ids") or []],
@@ -8081,6 +8117,31 @@ class RpcClient:
 
     # ---- BSS billing ----
 
+    def native_site(self):
+        """账号实际所属站点，由阿里云自己回答。
+
+        ``QueryAccountBalance`` 只在该账号所属站点的域名下成功，跨站返回
+        ``AuthSiteFail: auth site failed``。这比任何本地默认值可靠：旧版本给
+        香港实例写死过 global，结果「国际站 / $」与真实的中国站 CNY 账户不符。
+        返回 (site, currency)；两个域名都失败时返回 (None, None)。
+        """
+        for domain, site, currency in (
+            (BSS_DOMAIN, "cn", "CNY"),
+            (BSS_DOMAIN_INTL, "global", "USD"),
+        ):
+            try:
+                data = self.call(domain, BSS_VERSION, "QueryAccountBalance", {}, region="")
+            except AliyunRpcError:
+                continue
+            payload = (data or {}).get("Data")
+            if not isinstance(payload, dict):
+                continue
+            native = str(payload.get("Currency") or "").strip().upper()
+            if native in ("CNY", "USD"):
+                currency = native
+            return site, currency
+        return None, None
+
     def billing(self, currency="USD", cycle=None):
         cycle = cycle or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m")
         domains = [BSS_DOMAIN_INTL, BSS_DOMAIN]
@@ -8187,12 +8248,19 @@ def normalize_site(value, default="global"):
 
 
 def site_from_billing(billing):
-    """账单配置里能读出的站点；自定义账单按币种反推。"""
+    """账单配置里能读出的站点。
+
+    ``site="custom"`` 表示用户自己配了端点（可能是任意区域/币种），它不携带
+    站点信息，直接返回 None —— 否则反推出来的币种会反过来改写实例的真实站点。
+    """
     if not isinstance(billing, dict):
         return None
-    key = site_key(billing.get("site"))
+    raw_site = str(billing.get("site") or "").strip().lower()
+    key = site_key(raw_site)
     if key:
         return key
+    if raw_site == "custom":
+        return None
     currency = str(billing.get("currency_code") or "").strip().upper()
     if currency == "CNY":
         return "cn"
@@ -18376,7 +18444,7 @@ def load_config():
     return config
 
 
-def sync_account_views(config, source=None):
+def sync_account_views(config, source=None, override_custom=None):
     """Keep ``accounts`` and ``users`` describing the same instances.
 
     The scheduling panel edits ``accounts``; the classic console, the daemon
@@ -18388,6 +18456,11 @@ def sync_account_views(config, source=None):
     scheduling panel). ``None`` means load time: no side is authoritative, so
     each field is taken from whichever side actually holds a value and stored
     values are never replaced by stale defaults.
+
+    ``override_custom`` decides whether a 账单站点 saved as "custom" may be
+    replaced by the cn/global preset. It defaults to True when the scheduling
+    panel saves (that panel only offers the two presets) and False otherwise,
+    so the site-calibration path never clobbers a hand-configured endpoint.
 
     Shared fields map 1:1: name/ak/sk/region/instance_id and
     ``quota_gb`` <-> ``traffic_limit_gb``. Fields that only the classic console
@@ -18554,7 +18627,11 @@ def sync_account_views(config, source=None):
         for key in ("stop_mode", "billing", "schedule"):
             if user.get(key) is not None:
                 row[key] = user[key]
-        apply_billing_site(row, site, override_custom=(source == "accounts"))
+        if override_custom is None:
+            allow_custom_override = source == "accounts"
+        else:
+            allow_custom_override = bool(override_custom)
+        apply_billing_site(row, site, override_custom=allow_custom_override)
         rebuilt.append(row)
 
         # Mirror the merged result back so both stores agree after this call.
@@ -20954,6 +21031,67 @@ def cdt_configured(config):
         return False
 
 
+def reconcile_account_sites(config, state):
+    """用阿里云自报的站点纠正配置，返回是否有改动。
+
+    账号属于中国站还是国际站，阿里云自己最清楚：QueryAccountBalance 只在该
+    账号所属站点的域名下成功，跨站返回 AuthSiteFail。旧版本给实例写死过默认
+    站点，于是出现「国际站 / $1.11 USD」配一个中国站 CNY 账户的显示。
+
+    每轮刷新都会把实测结果记进 state["cdt"]["native_site"]，这里把它落回配置，
+    让下一轮 load_config 的合并不会再被旧值覆盖。
+    """
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        return False
+    cdt_state = state.get("cdt") if isinstance(state, dict) else None
+    native = cdt_state.get("native_site") if isinstance(cdt_state, dict) else None
+    if not isinstance(native, dict) or not native:
+        return False
+    by_instance = {}
+    for user in config.get("users") or []:
+        if isinstance(user, dict):
+            key = str(user.get("instance_id") or "").strip()
+            if key:
+                by_instance[key] = user
+    changed = False
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        instance_id = str(account.get("instance_id") or "").strip()
+        key = cdt_panel._credential_key(account)
+        entry = native.get(key)
+        if not instance_id or not isinstance(entry, dict):
+            continue
+        site = site_key(entry.get("site"))
+        if not site:
+            continue
+        if site_key(account.get("site")) != site:
+            account["site"] = site
+            changed = True
+        user = by_instance.get(instance_id)
+        if not isinstance(user, dict):
+            continue
+        # users 侧的顶层 site 也必须跟上：刷新阶段只改了 accounts，若这里不补，
+        # 下一次 load_config 的合并会拿旧的 users.site 把 accounts 改回去。
+        if site_key(user.get("site")) != site:
+            user["site"] = site
+            changed = True
+        billing = user.get("billing")
+        if not isinstance(billing, dict):
+            billing = dict(DEFAULT_BILLING)
+            user["billing"] = billing
+        # 只改预设账单；自定义端点（site=custom）保留，避免覆盖手工配置。
+        if site_key(billing.get("site")) is None:
+            continue
+        preset = SITE_BILLING_PRESETS[site]
+        for field in ("site", "endpoint", "region", "currency_code", "currency_symbol"):
+            if billing.get(field) != preset[field]:
+                billing[field] = preset[field]
+                changed = True
+    return changed
+
+
 def cdt_event_notifier(config):
     """Build the ``notify(event, title, body)`` callback used by the engine."""
     telegram = config.get("telegram", {})
@@ -21045,6 +21183,11 @@ def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_eve
             current["accounts"] = config.get("accounts", current.get("accounts", []))
             current["groups"] = config.get("groups", current.get("groups", []))
             current["domains"] = config.get("domains", current.get("domains", []))
+            # 刷新实测出的真实站点要落回配置，否则下一轮合并又读回旧值。
+            # 纠正后以 accounts 为准重同步：刚写入的 site 才是实测事实，不能让
+            # billing 里的旧预设反过来把它改回去。
+            if reconcile_account_sites(current, state):
+                sync_account_views(current, source="accounts", override_custom=False)
             # Only a real scheduling pass stamps the plan time; a refresh-only
             # round (scheduling disabled) must not look like it planned.
             if result and result.get("enabled"):
@@ -21683,7 +21826,7 @@ UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
 APP_VERSION = "1.8.6"
-LOCAL_RELEASE_ID = "8f8691f42a35a0219e572b7e0cf07c0e0f741b156b3d1a5587889d43d689d348"
+LOCAL_RELEASE_ID = "6f9b18e0d563669fea47b78c84836c25de92a3ecc6d63228e778c832168b011b"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
