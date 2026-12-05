@@ -2648,23 +2648,27 @@
       </div>`;
     }
 
-    function renderCdt(data) {
+    function renderCdt(payload) {
+      // GET /api/cdt returns {ok, cdt}; unwrap so state/settings/accounts are
+      // read from the payload itself instead of the envelope.
+      const data = payload && payload.cdt ? payload.cdt : (payload || {});
+      const settings = data.settings || {};
+      const state = data.state || {};
       cdtState.data = data;
       const accounts = data.accounts || [], groups = data.groups || [], domains = data.domains || [];
-      const evicted = new Set(data.state.evicted_ids || []);
+      const evicted = new Set(state.evicted_ids || []);
       $("cdtSummaryAccounts").textContent = accounts.length;
-      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || data.settings.protection_threshold_pct) && !evicted.has(item.id)).length;
+      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || settings.protection_threshold_pct) && !evicted.has(item.id)).length;
       $("cdtSummaryEvicted").textContent = evicted.size;
       $("cdtSummaryGroups").textContent = `${groups.length} / ${domains.length}`;
-      $("cdtSummary").textContent = data.state.last_planned_at ? `上次调度 ${fmtDate(data.state.last_planned_at)} · ${data.state.last_summary || ""}` : "尚未执行调度";
+      $("cdtSummary").textContent = state.last_planned_at ? `上次调度 ${fmtDate(state.last_planned_at)} · ${state.last_summary || ""}` : "尚未执行调度";
       const notices = [];
       notices.push(data.enabled ? "调度已启用" : "调度未启用（仅监控，不开关机、不切 DNS）");
-      (data.state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
+      (state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
       $("cdtNotice").hidden = !notices.length;
       $("cdtNoticeText").textContent = notices.join("；");
 
-      const settings = data.settings;
-      $("cdtEnabled").checked = settings.enabled === undefined ? data.enabled : data.enabled;
+      $("cdtEnabled").checked = Boolean(data.enabled);
       $("cdtSwitchMode").value = settings.switch_mode;
       $("cdtQuotaGb").value = settings.quota_gb;
       $("cdtProtection").value = settings.protection_threshold_pct;

@@ -271,5 +271,79 @@ class JsonSafetyTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
 
 
+class FrontendContractTests(unittest.TestCase):
+    """Pin the wire format the CDT page depends on.
+
+    GET /api/cdt answers {ok, cdt}; the renderer used to receive that envelope
+    and crash on `data.state.evicted_ids` because state lives one level down.
+    """
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+
+    def test_render_unwraps_cdt_envelope(self):
+        self.assertIn('payload.cdt ? payload.cdt :', self.html)
+        self.assertIn("const state = data.state || {}", self.html)
+        self.assertIn("const settings = data.settings || {}", self.html)
+
+    def test_render_does_not_read_state_off_envelope(self):
+        # `data.state.` is only safe after unwrapping; the unwrapped binding is
+        # `state`, so the raw access must be gone.
+        self.assertNotIn("data.state.evicted_ids", self.html)
+        self.assertNotIn("data.state.last_planned_at", self.html)
+        self.assertNotIn("data.state.refresh_errors", self.html)
+
+    def test_get_cdt_returns_envelope(self):
+        with ConfigSandbox(base_config()):
+            handler = HandlerHarness(["api", "cdt"])
+            handler.do_GET()
+            status, payload = handler.response
+            self.assertEqual(status, 200)
+            self.assertIn("cdt", payload)
+            self.assertIn("state", payload["cdt"])
+            self.assertIn("evicted_ids", payload["cdt"]["state"])
+
+    def test_settings_post_returns_same_envelope(self):
+        with ConfigSandbox(base_config()):
+            handler = HandlerHarness(
+                ["api", "cdt", "settings"], {"enabled": True, "switch_mode": "dynamic"}
+            )
+            handler.do_POST()
+            status, payload = handler.response
+            self.assertEqual(status, 200)
+            self.assertIn("cdt", payload)
+            self.assertIn("settings", payload["cdt"])
+
+
+class RenderContractExecutionTests(unittest.TestCase):
+    """Run the real CDT renderer against the real API envelope.
+
+    String assertions cannot catch a shape mismatch; this executes the page's
+    own JavaScript in Node so `data.state.evicted_ids` style breakage fails
+    here. Skipped when node is unavailable.
+    """
+
+    def test_renderer_accepts_api_envelope(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = ROOT / "tests" / "js" / "cdt_render_contract.js"
+        result = subprocess.run(
+            [node, str(script)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RENDER OK", result.stdout)
+        # evicted_ids must reach the counter, not be swallowed by the envelope.
+        self.assertIn("pool/evict: 0 / 1", result.stdout)
+        self.assertIn("quota    : 250", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

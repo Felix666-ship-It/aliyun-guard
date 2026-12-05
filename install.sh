@@ -10680,7 +10680,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 PID_FILE = APP_DIR / "web-panel.pid"
@@ -15036,23 +15036,27 @@ __AG_WEB_PY_EOF__
       </div>`;
     }
 
-    function renderCdt(data) {
+    function renderCdt(payload) {
+      // GET /api/cdt returns {ok, cdt}; unwrap so state/settings/accounts are
+      // read from the payload itself instead of the envelope.
+      const data = payload && payload.cdt ? payload.cdt : (payload || {});
+      const settings = data.settings || {};
+      const state = data.state || {};
       cdtState.data = data;
       const accounts = data.accounts || [], groups = data.groups || [], domains = data.domains || [];
-      const evicted = new Set(data.state.evicted_ids || []);
+      const evicted = new Set(state.evicted_ids || []);
       $("cdtSummaryAccounts").textContent = accounts.length;
-      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || data.settings.protection_threshold_pct) && !evicted.has(item.id)).length;
+      $("cdtSummaryPool").textContent = accounts.filter(item => item.ddns_enabled && item.traffic_percent !== null && item.traffic_percent < (item.protection_threshold_pct || settings.protection_threshold_pct) && !evicted.has(item.id)).length;
       $("cdtSummaryEvicted").textContent = evicted.size;
       $("cdtSummaryGroups").textContent = `${groups.length} / ${domains.length}`;
-      $("cdtSummary").textContent = data.state.last_planned_at ? `上次调度 ${fmtDate(data.state.last_planned_at)} · ${data.state.last_summary || ""}` : "尚未执行调度";
+      $("cdtSummary").textContent = state.last_planned_at ? `上次调度 ${fmtDate(state.last_planned_at)} · ${state.last_summary || ""}` : "尚未执行调度";
       const notices = [];
       notices.push(data.enabled ? "调度已启用" : "调度未启用（仅监控，不开关机、不切 DNS）");
-      (data.state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
+      (state.refresh_errors || []).slice(0, 3).forEach(item => notices.push(item));
       $("cdtNotice").hidden = !notices.length;
       $("cdtNoticeText").textContent = notices.join("；");
 
-      const settings = data.settings;
-      $("cdtEnabled").checked = settings.enabled === undefined ? data.enabled : data.enabled;
+      $("cdtEnabled").checked = Boolean(data.enabled);
       $("cdtSwitchMode").value = settings.switch_mode;
       $("cdtQuotaGb").value = settings.quota_gb;
       $("cdtProtection").value = settings.protection_threshold_pct;
@@ -18843,8 +18847,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.7.0"
-LOCAL_RELEASE_ID = "5fd0b58d7ae027c6bf2f7afad610e9e6ec99f28e09ef038482a4d12c0cbafd9c"
+APP_VERSION = "1.7.1"
+LOCAL_RELEASE_ID = "24acbcac27b0786d56f172b07d74c0e6692edf8c4661d2c409ba42f5886d11f7"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
