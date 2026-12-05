@@ -16,8 +16,18 @@
       document.documentElement.dataset.theme = theme;
       // Interface choice persists across sessions: if the replica panel was
       // last used, go straight there instead of flashing the classic console.
+      //
+      // Escape hatch: ?ui=console (or ?ui=cdt) forces the choice and updates
+      // the stored value. Without it a stale "cdt" plus a cached replica page
+      // would bounce the user between the two panels with no way out.
       try {
-        var ui = localStorage.getItem("ag-ui");
+        var forced = null;
+        var match = /[?&]ui=(console|cdt)(?:$|[&#])/.exec(location.search);
+        if (match) {
+          forced = match[1];
+          localStorage.setItem("ag-ui", forced);
+        }
+        var ui = forced || localStorage.getItem("ag-ui");
         if (ui === "cdt" && location.pathname !== "/cdt-panel") {
           window.__agRedirecting = true;
           location.replace("/cdt-panel");

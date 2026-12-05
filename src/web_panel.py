@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"

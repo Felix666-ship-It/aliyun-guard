@@ -773,10 +773,14 @@ class UiSwitchBackTests(unittest.TestCase):
 
     def test_back_button_clears_memory_before_navigating(self):
         """The replica's back button kept its "cdt" memory, so the console's
-        boot redirect sent the user straight back — no way to leave."""
-        idx_set = self.js.index('setItem("ag-ui", "console")')
-        idx_nav = self.js.index('location.assign("/")')
-        self.assertLess(idx_set, idx_nav)
+        boot redirect sent the user straight back — no way to leave.
+
+        It is now an <a href="/?ui=console">: the query flag both clears the
+        stored choice and suppresses the redirect, which also works when this
+        page's JS came from cache."""
+        cdt_html = (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8")
+        self.assertIn('href="/?ui=console"', cdt_html)
+        self.assertIn('setItem("ag-ui", "console")', self.js)
 
     def test_replica_exposes_update_and_logs(self):
         self.assertIn('id="updateCheckBtn"', self.cdt_html)
@@ -814,6 +818,46 @@ class ChartHoverTests(unittest.TestCase):
     def test_arrow_follows_the_sample(self):
         self.assertIn('--tip-arrow', self.html)
         self.assertNotIn('setProperty("--tip-arrow", "50%")', self.html)
+
+
+class UiEscapeHatchTests(unittest.TestCase):
+    """?ui=console must always get the user back, even with a stale memory."""
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "src" / "web_panel_cdt.js").read_text(encoding="utf-8")
+        self.cdt_html = (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8")
+
+    def test_console_accepts_ui_query(self):
+        self.assertIn("ui=(console|cdt)", self.html)
+        self.assertIn('localStorage.setItem("ag-ui", forced)', self.html)
+
+    def test_replica_redirects_on_ui_console(self):
+        self.assertIn('uiMatch[1] === "console"', self.js)
+        self.assertIn('window.location.replace("/")', self.js)
+
+    def test_back_link_carries_the_flag(self):
+        # An anchor (not a button) so it works even when this page's JS is
+        # cached, and the query flag clears the stored choice.
+        self.assertIn('href="/?ui=console"', self.cdt_html)
+        self.assertIn('id="backToConsoleBtn"', self.cdt_html)
+
+    def test_regex_has_no_control_characters(self):
+        """A stray  turned into a backspace byte once, silently breaking the
+        redirect. Guard both files against any control character."""
+        for name, text in (("web_panel.html", self.html), ("web_panel_cdt.js", self.js)):
+            for index, char in enumerate(text):
+                if ord(char) < 32 and char not in (chr(10), chr(13), chr(9)):
+                    self.fail("{} contains control char {} at {}".format(
+                        name, ord(char), index))
+
+    def test_ui_regex_actually_matches(self):
+        import re
+        pattern = re.compile(r"[?&]ui=(console|cdt)(?:$|[&#])")
+        self.assertTrue(pattern.search("?ui=console"))
+        self.assertTrue(pattern.search("?ui=console&x=1"))
+        self.assertTrue(pattern.search("?ui=cdt"))
+        self.assertFalse(pattern.search("?uix=console"))
 
 
 if __name__ == "__main__":

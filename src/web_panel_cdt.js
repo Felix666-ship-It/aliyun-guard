@@ -1274,10 +1274,9 @@
 
   // Switching back must clear the remembered choice first, otherwise the
   // classic console's boot redirect sends us straight back here.
-  $("backToConsoleBtn").addEventListener("click", function () {
-    try { localStorage.setItem("ag-ui", "console"); } catch (_) {}
-    window.location.assign("/");
-  });
+  // #backToConsoleBtn is an <a href="/?ui=console">: the query flag both
+  // clears the stored choice and stops the console's boot redirect, so it works
+  // even if this page's JS was served from cache.
 
   $("updateCheckBtn").addEventListener("click", function () {
     var button = $("updateCheckBtn");
@@ -1303,7 +1302,17 @@
   $("authMark").innerHTML = $("brandMark").innerHTML;
   renderMenus();
 
-  try { localStorage.setItem("ag-ui", "cdt"); } catch (_) {}
+  // ?ui=console forces the classic console and clears the stored choice, so a
+  // stale "cdt" can always be escaped even if this page got cached.
+  try {
+    var uiMatch = /[?&]ui=(console|cdt)(?:$|[&#])/.exec(window.location.search);
+    if (uiMatch && uiMatch[1] === "console") {
+      localStorage.setItem("ag-ui", "console");
+      window.location.replace("/");
+    } else {
+      localStorage.setItem("ag-ui", "cdt");
+    }
+  } catch (_) {}
 
   api("/api/session").then(function (data) {
     if (data.authenticated) { state.csrf = data.csrf; showApp(); }

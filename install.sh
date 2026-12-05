@@ -10812,7 +10812,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -12576,8 +12576,18 @@ __AG_WEB_PY_EOF__
       document.documentElement.dataset.theme = theme;
       // Interface choice persists across sessions: if the replica panel was
       // last used, go straight there instead of flashing the classic console.
+      //
+      // Escape hatch: ?ui=console (or ?ui=cdt) forces the choice and updates
+      // the stored value. Without it a stale "cdt" plus a cached replica page
+      // would bounce the user between the two panels with no way out.
       try {
-        var ui = localStorage.getItem("ag-ui");
+        var forced = null;
+        var match = /[?&]ui=(console|cdt)(?:$|[&#])/.exec(location.search);
+        if (match) {
+          forced = match[1];
+          localStorage.setItem("ag-ui", forced);
+        }
+        var ui = forced || localStorage.getItem("ag-ui");
         if (ui === "cdt" && location.pathname !== "/cdt-panel") {
           window.__agRedirecting = true;
           location.replace("/cdt-panel");
@@ -16036,7 +16046,7 @@ __AG_WEB_HTML_EOF__
           <div class="theme-menu" id="themeMenu"></div>
           <div class="theme-menu" id="accentMenu"></div>
           <button class="btn ghost lang-btn" type="button" id="updateCheckBtn" title="检查更新" aria-label="检查更新">⟳</button>
-          <button class="btn ghost lang-btn" type="button" id="backToConsoleBtn" title="返回经典控制台" aria-label="返回经典控制台">⌂</button>
+          <a class="btn ghost lang-btn" href="/?ui=console" id="backToConsoleBtn" title="返回经典控制台" aria-label="返回经典控制台">⌂</a>
           <button class="btn ghost lang-btn" type="button" id="logoutBtn" title="退出登录">⏻</button>
         </div>
       </div>
@@ -17859,10 +17869,9 @@ __AG_WEB_CDT_CSS_EOF__
 
   // Switching back must clear the remembered choice first, otherwise the
   // classic console's boot redirect sends us straight back here.
-  $("backToConsoleBtn").addEventListener("click", function () {
-    try { localStorage.setItem("ag-ui", "console"); } catch (_) {}
-    window.location.assign("/");
-  });
+  // #backToConsoleBtn is an <a href="/?ui=console">: the query flag both
+  // clears the stored choice and stops the console's boot redirect, so it works
+  // even if this page's JS was served from cache.
 
   $("updateCheckBtn").addEventListener("click", function () {
     var button = $("updateCheckBtn");
@@ -17888,7 +17897,17 @@ __AG_WEB_CDT_CSS_EOF__
   $("authMark").innerHTML = $("brandMark").innerHTML;
   renderMenus();
 
-  try { localStorage.setItem("ag-ui", "cdt"); } catch (_) {}
+  // ?ui=console forces the classic console and clears the stored choice, so a
+  // stale "cdt" can always be escaped even if this page got cached.
+  try {
+    var uiMatch = /[?&]ui=(console|cdt)(?:$|[&#])/.exec(window.location.search);
+    if (uiMatch && uiMatch[1] === "console") {
+      localStorage.setItem("ag-ui", "console");
+      window.location.replace("/");
+    } else {
+      localStorage.setItem("ag-ui", "cdt");
+    }
+  } catch (_) {}
 
   api("/api/session").then(function (data) {
     if (data.authenticated) { state.csrf = data.csrf; showApp(); }
@@ -21467,8 +21486,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.2"
-LOCAL_RELEASE_ID = "a64aca01ef2f5d9f67eba21f5ab55b6ea622978ac950385a8ea97fba437dde76"
+APP_VERSION = "1.8.3"
+LOCAL_RELEASE_ID = "98c41e631da62127d570f1ca6752edca6f7c00948c931859c8353037fa1a3ad5"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
