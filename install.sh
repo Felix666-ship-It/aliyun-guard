@@ -10812,7 +10812,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -14438,7 +14438,7 @@ __AG_WEB_PY_EOF__
           + `<path class="chart-focus" d="M ${point.x} ${point.y} h .01"></path>`;
       }).join("");
       const latest = coords[coords.length - 1];
-      return `<div class="sparkline"><svg viewBox="0 0 320 58" preserveAspectRatio="none" aria-hidden="true"><line class="chart-baseline" x1="4" y1="48" x2="316" y2="48"/><path class="chart-area" d="${area}"/>${coords.length > 1 ? `<polyline class="chart-line" points="${polyline}"/>` : ""}<path class="chart-point" d="M ${latest.x} ${latest.y} h .01"></path>${hits}</svg><div class="chart-tooltip" role="tooltip" hidden></div></div>`;
+      return `<div class="sparkline"><svg viewBox="0 0 320 58" preserveAspectRatio="none" aria-hidden="true"><line class="chart-baseline" x1="4" y1="48" x2="316" y2="48"/><path class="chart-area" d="${area}"/>${coords.length > 1 ? `<polyline class="chart-line" points="${polyline}"/>` : ""}<path class="chart-point" d="M ${latest.x} ${latest.y} h .01"></path>${hits}</svg></div>`;
     }
 
     function instanceCard(item) {
@@ -14853,24 +14853,36 @@ __AG_WEB_PY_EOF__
       return point.action_performed ? `${label}（已执行）` : `${label}（未执行）`;
     }
 
+    function chartTooltipElement() {
+      // One shared tooltip on <body>. Keeping per-chart copies meant the copy
+      // disappeared from its .sparkline once moved, so hover stopped working
+      // after the first use.
+      let tooltip = document.getElementById("chartTooltip");
+      if (!tooltip) {
+        tooltip = document.createElement("div");
+        tooltip.id = "chartTooltip";
+        tooltip.className = "chart-tooltip";
+        tooltip.setAttribute("role", "tooltip");
+        tooltip.hidden = true;
+        document.body.appendChild(tooltip);
+      }
+      return tooltip;
+    }
+
     function showChartTooltip(target, pointerX = null) {
       const card = target.closest("[data-index]");
       const item = state.dashboard?.users.find(value => value.index === Number(card?.dataset.index));
       const point = item?.history?.[Number(target.dataset.point)];
       const container = target.closest(".sparkline");
-      const tooltip = container?.querySelector(".chart-tooltip");
-      if (!point || !tooltip) return;
+      const tooltip = chartTooltipElement();
+      if (!point || !container) return;
       const before = point.status_before;
       const after = point.status || "Unknown";
       const status = before && before !== after ? `${before} → ${after}` : after;
       tooltip.innerHTML = `<div class="tooltip-title">${esc(fmtDate(point.at))}</div><div class="tooltip-row"><span>当时流量</span><strong>${fmtNum(point.value)} GB</strong></div><div class="tooltip-row"><span>ECS 状态</span><strong>${esc(status)}</strong></div><div class="tooltip-row"><span>执行动作</span><strong>${esc(actionText(point))}</strong></div><div class="tooltip-row"><span>检测结果</span><strong>${esc(point.message || "历史样本无详细结果")}</strong></div>`;
-      // Any ancestor with a transform (the card lifts on hover) becomes the
-      // containing block for position:fixed. Move the tooltip to <body> so its
-      // coordinates are always viewport coordinates.
-      if (tooltip.parentElement !== document.body) {
-        document.body.appendChild(tooltip);
-        tooltip.dataset.owner = card ? String(card.dataset.index) : "";
-      }
+      // The tooltip lives on <body>: any ancestor transform (the card lifts on
+      // hover) would otherwise become its containing block and break fixed
+      // positioning.
       tooltip.hidden = false;
       requestAnimationFrame(() => {
         // Fixed positioning, so work in viewport coordinates: the anchor is the
@@ -14890,9 +14902,8 @@ __AG_WEB_PY_EOF__
       });
     }
 
-    function hideChartTooltip(target) {
-      const tooltip = target?.closest(".sparkline")?.querySelector(".chart-tooltip")
-        || document.querySelector(".chart-tooltip:not([hidden])");
+    function hideChartTooltip(_target) {
+      const tooltip = document.getElementById("chartTooltip");
       if (tooltip) tooltip.hidden = true;
     }
 
@@ -15057,9 +15068,11 @@ __AG_WEB_PY_EOF__
     $("instances").addEventListener("pointerout", event => {
       const sparkline = event.target.closest(".sparkline");
       if (!sparkline || sparkline.contains(event.relatedTarget)) return;
-      const tooltip = sparkline.querySelector(".chart-tooltip");
-      if (tooltip) tooltip.hidden = true;
+      hideChartTooltip(event.target);
     });
+    // Leaving the window (or scrolling the chart away) must dismiss it too.
+    document.addEventListener("pointerleave", () => hideChartTooltip(null));
+    window.addEventListener("scroll", () => hideChartTooltip(null), { passive: true });
     $("instances").addEventListener("focusin", event => { const target = event.target.closest(".chart-hit"); if (target) showChartTooltip(target); });
     $("instances").addEventListener("focusout", event => { const target = event.target.closest(".chart-hit"); if (target) hideChartTooltip(target); });
     $("instances").addEventListener("pointerdown", event => { const target = event.target.closest(".chart-hit"); if (target) { event.stopPropagation(); showChartTooltip(target); } });
@@ -21486,8 +21499,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.3"
-LOCAL_RELEASE_ID = "98c41e631da62127d570f1ca6752edca6f7c00948c931859c8353037fa1a3ad5"
+APP_VERSION = "1.8.4"
+LOCAL_RELEASE_ID = "1e2a81f0682eee14827990d1ff648d939aae7a158d0887e13bb53abb5a55b436"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

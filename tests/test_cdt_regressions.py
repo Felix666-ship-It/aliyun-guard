@@ -860,5 +860,33 @@ class UiEscapeHatchTests(unittest.TestCase):
         self.assertFalse(pattern.search("?uix=console"))
 
 
+class ChartTooltipSingletonTests(unittest.TestCase):
+    """Hover must keep working on every point, not just the first one."""
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+
+    def test_single_shared_tooltip_on_body(self):
+        # Per-chart tooltips were appended to <body> on first hover, so the
+        # copy vanished from its .sparkline and later hovers found nothing.
+        self.assertIn('id = "chartTooltip"', self.html)
+        self.assertIn("document.body.appendChild(tooltip)", self.html)
+        self.assertNotIn('class="chart-tooltip" role="tooltip" hidden', self.html)
+
+    def test_lookup_is_not_scoped_to_the_sparkline(self):
+        self.assertIn("function chartTooltipElement()", self.html)
+        self.assertNotIn('container?.querySelector(".chart-tooltip")', self.html)
+
+    def test_hide_uses_the_shared_element(self):
+        self.assertIn("function hideChartTooltip(_target)", self.html)
+        # and it is wired for pointerout, window leave and scroll
+        self.assertIn('document.addEventListener("pointerleave"', self.html)
+        self.assertIn('window.addEventListener("scroll"', self.html)
+
+    def test_console_entry_link_survives(self):
+        # sanity: the console still links to the replica
+        self.assertIn('href="/cdt-panel"', self.html)
+
+
 if __name__ == "__main__":
     unittest.main()
