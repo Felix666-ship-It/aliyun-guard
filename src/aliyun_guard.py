@@ -29,10 +29,8 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
-import aliyun_rpc
 import cdt_engine
 import cdt_panel
-import ddns
 import notify_templates
 
 try:
@@ -316,8 +314,138 @@ def load_json(path, default):
 
 def load_config():
     config = deep_merge(DEFAULT_CONFIG, load_json(CONFIG_FILE, DEFAULT_CONFIG))
+    sync_account_views(config)
     validate_config(config)
     config["telegram"]["node_urls"] = telegram_node_urls(config["telegram"])
+    return config
+
+
+def sync_account_views(config):
+    """Keep ``accounts`` and ``users`` describing the same instances.
+
+    The scheduling panel edits ``accounts``; the classic console, the daemon
+    cycle, the bot and the backup format all read ``users``. Without a bridge
+    an instance added in one panel would be invisible in the other, so:
+
+    * ``accounts`` is the source of truth for identity (name / AK / region /
+      instance id) and for ``quota_gb`` -> ``traffic_limit_gb``.
+    * Fields only the classic console has (``actions_enabled``,
+      ``instance_log_enabled``, ``paused``, ``billing``, ``schedule``) are kept
+      from the matching ``users`` row.
+    * A ``users`` row with no ``accounts`` twin is imported into ``accounts``,
+      so an install upgraded from before the scheduling panel keeps working.
+
+    Idempotent, and only mutates the dict it is given; nothing is written to
+    disk here.
+    """
+    users = config.get("users")
+    if not isinstance(users, list):
+        users = []
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+
+    # A classic-only install has users and no accounts yet: import them so the
+    # scheduling panel can see the instances, then derive users from accounts.
+    # When accounts is empty there is nothing to derive from, so leave users
+    # exactly as the operator configured them.
+    if not accounts:
+        for user in users:
+            if not isinstance(user, dict):
+                continue
+            instance_id = str(user.get("instance_id") or "").strip()
+            if not instance_id:
+                continue
+            accounts.append(
+                {
+                    "id": instance_id,
+                    "name": str(user.get("name") or instance_id),
+                    "access_key_id": str(user.get("ak") or ""),
+                    "access_key_secret": str(user.get("sk") or ""),
+                    "region": str(user.get("region") or ""),
+                    "instance_id": instance_id,
+                    "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                    "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                    "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                    "billing_enabled": bool(user.get("billing_enabled", True)),
+                    "group_ids": list(user.get("group_ids") or []),
+                }
+            )
+        config["accounts"] = accounts
+        return config
+
+    by_instance = {}
+    for user in users:
+        if not isinstance(user, dict):
+            continue
+        key = str(user.get("instance_id") or "").strip()
+        if key:
+            by_instance[key] = user
+
+    from_accounts = []
+    seen = set()
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        instance_id = str(account.get("instance_id") or "").strip()
+        if not instance_id or instance_id in seen:
+            continue
+        seen.add(instance_id)
+        source = by_instance.get(instance_id, {})
+        quota = account.get("quota_gb")
+        try:
+            quota_value = float(quota) if quota is not None else float(
+                source.get("traffic_limit_gb") or 200
+            )
+        except (TypeError, ValueError):
+            quota_value = 200.0
+        row = {
+            "name": str(account.get("name") or source.get("name") or instance_id),
+            "ak": str(account.get("access_key_id") or source.get("ak") or ""),
+            "sk": str(account.get("access_key_secret") or source.get("sk") or ""),
+            "region": str(account.get("region") or source.get("region") or ""),
+            "instance_id": instance_id,
+            "traffic_limit_gb": quota_value,
+            "actions_enabled": bool(source.get("actions_enabled", True)),
+            "paused": bool(source.get("paused", False)),
+            "instance_log_enabled": bool(source.get("instance_log_enabled", False)),
+        }
+        for key in ("stop_mode", "billing", "schedule", "site"):
+            if source.get(key) is not None:
+                row[key] = source[key]
+        from_accounts.append(row)
+
+    # Import classic-only instances so both panels list the same machines.
+    for instance_id, user in by_instance.items():
+        if instance_id in seen:
+            continue
+        accounts.append(
+            {
+                "id": instance_id,
+                "name": str(user.get("name") or instance_id),
+                "access_key_id": str(user.get("ak") or ""),
+                "access_key_secret": str(user.get("sk") or ""),
+                "region": str(user.get("region") or ""),
+                "instance_id": instance_id,
+                "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                "site": "cn" if str(user.get("site") or "") in ("cn", "china") else "global",
+                "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                "billing_enabled": bool(user.get("billing_enabled", True)),
+                "group_ids": list(user.get("group_ids") or []),
+            }
+        )
+
+    # Classic-only rows stay as they are: dropping them would silently stop
+    # monitoring machines the operator configured before the scheduling panel
+    # existed. They are also mirrored into accounts above, so both panels
+    # list every instance.
+    classic_only = [
+        user
+        for instance_id, user in by_instance.items()
+        if instance_id not in seen
+    ]
+    config["users"] = from_accounts + classic_only
+    config["accounts"] = accounts
     return config
 
 

@@ -1259,6 +1259,8 @@
   $("authMark").innerHTML = $("brandMark").innerHTML;
   renderMenus();
 
+  try { localStorage.setItem("ag-ui", "cdt"); } catch (_) {}
+
   api("/api/session").then(function (data) {
     if (data.authenticated) { state.csrf = data.csrf; showApp(); }
     else showAuth();

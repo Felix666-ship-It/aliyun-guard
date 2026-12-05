@@ -6577,7 +6577,6 @@ def account_public(account, cdt):
         "billing_balance": billing.get("balance"),
         "billing_balance_currency": billing.get("balance_currency") or "",
         "last_seen_at": account.get("last_seen_at"),
-        "stop_reason": str(account.get("stop_reason") or ""),
         "instance_type": str(account.get("instance_type") or ""),
         "zone_id": str(account.get("zone_id") or ""),
     }
@@ -10409,6 +10408,41 @@ def _add_telegram_subscription(guard, data, subscription_url):
 
 
 @_config_transaction
+def delete_all_telegram_nodes(guard):
+    """Remove every saved Telegram node and its subscription in one call.
+
+    Node deletion used to be one-at-a-time; clearing a long list meant
+    clicking through each row. This drops the node list, the subscription and
+    its cached import, and falls back to a direct connection when the active
+    node was one of them.
+    """
+    config = guard.load_config()
+    telegram = config.setdefault("telegram", {})
+    nodes = guard.telegram_node_urls(telegram)
+    subscription_nodes = guard.telegram_subscription_node_urls(telegram)
+    total = len(nodes)
+    active = str(telegram.get("node_url", "") or "").strip()
+    was_node_mode = str(telegram.get("connection_mode", "") or "") == "node"
+
+    telegram["node_urls"] = []
+    telegram["subscription_node_urls"] = []
+    telegram["subscription_url"] = ""
+    telegram["subscription_last_refresh_epoch"] = 0
+    telegram["subscription_last_attempt_epoch"] = 0
+    telegram["node_url"] = ""
+    if was_node_mode:
+        telegram["connection_mode"] = "direct"
+    _save_config(guard, config)
+    if was_node_mode or active:
+        telegram_proxy.stop_node_proxy()
+    return {
+        "deleted_nodes": total,
+        "deleted_subscription_nodes": len(subscription_nodes),
+        "connection_mode": str(telegram.get("connection_mode", "direct")),
+        "was_node_mode": was_node_mode,
+    }
+
+
 def telegram_node_action(guard, index, action):
     config = guard.load_config()
     telegram = config.setdefault("telegram", {})
@@ -10772,7 +10806,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -11995,6 +12029,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 )
                 self._json({"ok": True, "result": result})
                 return
+            if parts == ["api", "telegram", "nodes", "delete-all"]:
+                self._read_json()
+                result = web_actions.delete_all_telegram_nodes(self.server.guard)
+                self._json({"ok": True, "result": result})
+                return
             if (
                 len(parts) == 5
                 and parts[:3] == ["api", "telegram", "nodes"]
@@ -12529,6 +12568,15 @@ __AG_WEB_PY_EOF__
         theme = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
       }
       document.documentElement.dataset.theme = theme;
+      // Interface choice persists across sessions: if the replica panel was
+      // last used, go straight there instead of flashing the classic console.
+      try {
+        var ui = localStorage.getItem("ag-ui");
+        if (ui === "cdt" && location.pathname !== "/cdt-panel") {
+          window.__agRedirecting = true;
+          location.replace("/cdt-panel");
+        }
+      } catch (_) {}
     })();
   </script>
   <style>
@@ -13780,7 +13828,7 @@ __AG_WEB_PY_EOF__
             <summary class="panel-head" title="展开或收起节点管理"><div><h2>节点管理</h2><p>VLESS、VMess、Shadowsocks、Trojan、Hysteria2、TUIC、AnyTLS；订阅会自动选择可用节点</p></div><div class="panel-head-meta"><strong id="nodeCount">0 个节点</strong><span id="subscriptionStatus">未配置订阅</span></div><span class="panel-chev" data-icon="chevron-down"></span></summary>
             <form id="nodeAddForm" class="panel-body">
               <div class="field"><label for="nodeUrl">节点链接或订阅地址</label><textarea id="nodeUrl" autocomplete="off" placeholder="vless://、vmess://、ss://、trojan://、hy2://、tuic://、anytls:// 或 https://" required></textarea></div>
-              <div style="display:flex;justify-content:flex-end"><button class="button primary" type="submit"><span data-icon="plus"></span>导入订阅或测试保存节点</button></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap"><button id="nodeDeleteAllButton" class="button small danger" type="button"><span data-icon="trash-2"></span>一键删除全部节点</button><button class="button primary" type="submit"><span data-icon="plus"></span>导入订阅或测试保存节点</button></div>
               <div id="nodeResult" class="inline-result" hidden></div>
             </form>
             <div id="nodeList" class="node-list"></div>
@@ -14278,6 +14326,12 @@ __AG_WEB_PY_EOF__
       root.dataset.theme = readStored("ag-theme", APPEARANCE.themes.map(t => t.id), root.dataset.theme || "dark");
       root.dataset.accent = readStored("ag-accent", APPEARANCE.accents.map(a => a.id), root.dataset.accent || "teal");
       renderPalette();
+    }
+
+    // Record "console" only when this page actually stays on screen; a
+    // redirect to the replica must not overwrite the remembered choice.
+    if (!window.__agRedirecting) {
+      try { localStorage.setItem("ag-ui", "console"); } catch (_) {}
     }
 
     $("themeToggle").addEventListener("click", () => {
@@ -15215,6 +15269,28 @@ __AG_WEB_PY_EOF__
         await loadManagement();
       } catch (error) { setInlineResult($("nodeResult"), error.message, true); }
       finally { submit.disabled = false; }
+    });
+
+    $("nodeDeleteAllButton").addEventListener("click", async () => {
+      const telegram = state.management?.telegram;
+      const total = telegram ? telegram.nodes.length : 0;
+      if (!total) { toast("当前没有已保存节点"); return; }
+      const confirmed = await confirmAction({
+        title: "删除全部节点",
+        message: `确认删除全部 ${total} 个节点？订阅配置也会一并清除；若正在使用节点模式，会切回直连。`,
+        confirmText: "全部删除",
+      });
+      if (!confirmed) return;
+      const button = $("nodeDeleteAllButton");
+      button.disabled = true;
+      setInlineResult($("nodeResult"), "正在删除全部节点...");
+      try {
+        const data = await api("/api/telegram/nodes/delete-all", { method: "POST", body: {} });
+        const result = data.result || {};
+        setInlineResult($("nodeResult"), `已删除 ${result.deleted_nodes || 0} 个节点、${result.deleted_subscription_nodes || 0} 个订阅节点${result.was_node_mode ? "，已切回直连" : ""}`);
+        await loadManagement();
+      } catch (error) { setInlineResult($("nodeResult"), error.message, true); }
+      finally { button.disabled = false; }
     });
 
     $("nodeList").addEventListener("click", async event => {
@@ -17720,6 +17796,8 @@ __AG_WEB_CDT_CSS_EOF__
   $("authMark").innerHTML = $("brandMark").innerHTML;
   renderMenus();
 
+  try { localStorage.setItem("ag-ui", "cdt"); } catch (_) {}
+
   api("/api/session").then(function (data) {
     if (data.authenticated) { state.csrf = data.csrf; showApp(); }
     else showAuth();
@@ -17758,10 +17836,8 @@ except ImportError as exc:
 
 import telegram_proxy
 import s3_backup
-import aliyun_rpc
 import cdt_engine
 import cdt_panel
-import ddns
 import notify_templates
 
 try:
@@ -18045,8 +18121,138 @@ def load_json(path, default):
 
 def load_config():
     config = deep_merge(DEFAULT_CONFIG, load_json(CONFIG_FILE, DEFAULT_CONFIG))
+    sync_account_views(config)
     validate_config(config)
     config["telegram"]["node_urls"] = telegram_node_urls(config["telegram"])
+    return config
+
+
+def sync_account_views(config):
+    """Keep ``accounts`` and ``users`` describing the same instances.
+
+    The scheduling panel edits ``accounts``; the classic console, the daemon
+    cycle, the bot and the backup format all read ``users``. Without a bridge
+    an instance added in one panel would be invisible in the other, so:
+
+    * ``accounts`` is the source of truth for identity (name / AK / region /
+      instance id) and for ``quota_gb`` -> ``traffic_limit_gb``.
+    * Fields only the classic console has (``actions_enabled``,
+      ``instance_log_enabled``, ``paused``, ``billing``, ``schedule``) are kept
+      from the matching ``users`` row.
+    * A ``users`` row with no ``accounts`` twin is imported into ``accounts``,
+      so an install upgraded from before the scheduling panel keeps working.
+
+    Idempotent, and only mutates the dict it is given; nothing is written to
+    disk here.
+    """
+    users = config.get("users")
+    if not isinstance(users, list):
+        users = []
+    accounts = config.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+
+    # A classic-only install has users and no accounts yet: import them so the
+    # scheduling panel can see the instances, then derive users from accounts.
+    # When accounts is empty there is nothing to derive from, so leave users
+    # exactly as the operator configured them.
+    if not accounts:
+        for user in users:
+            if not isinstance(user, dict):
+                continue
+            instance_id = str(user.get("instance_id") or "").strip()
+            if not instance_id:
+                continue
+            accounts.append(
+                {
+                    "id": instance_id,
+                    "name": str(user.get("name") or instance_id),
+                    "access_key_id": str(user.get("ak") or ""),
+                    "access_key_secret": str(user.get("sk") or ""),
+                    "region": str(user.get("region") or ""),
+                    "instance_id": instance_id,
+                    "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                    "site": "cn" if str(user.get("site") or "") == "cn" else "global",
+                    "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                    "billing_enabled": bool(user.get("billing_enabled", True)),
+                    "group_ids": list(user.get("group_ids") or []),
+                }
+            )
+        config["accounts"] = accounts
+        return config
+
+    by_instance = {}
+    for user in users:
+        if not isinstance(user, dict):
+            continue
+        key = str(user.get("instance_id") or "").strip()
+        if key:
+            by_instance[key] = user
+
+    from_accounts = []
+    seen = set()
+    for account in accounts:
+        if not isinstance(account, dict):
+            continue
+        instance_id = str(account.get("instance_id") or "").strip()
+        if not instance_id or instance_id in seen:
+            continue
+        seen.add(instance_id)
+        source = by_instance.get(instance_id, {})
+        quota = account.get("quota_gb")
+        try:
+            quota_value = float(quota) if quota is not None else float(
+                source.get("traffic_limit_gb") or 200
+            )
+        except (TypeError, ValueError):
+            quota_value = 200.0
+        row = {
+            "name": str(account.get("name") or source.get("name") or instance_id),
+            "ak": str(account.get("access_key_id") or source.get("ak") or ""),
+            "sk": str(account.get("access_key_secret") or source.get("sk") or ""),
+            "region": str(account.get("region") or source.get("region") or ""),
+            "instance_id": instance_id,
+            "traffic_limit_gb": quota_value,
+            "actions_enabled": bool(source.get("actions_enabled", True)),
+            "paused": bool(source.get("paused", False)),
+            "instance_log_enabled": bool(source.get("instance_log_enabled", False)),
+        }
+        for key in ("stop_mode", "billing", "schedule", "site"):
+            if source.get(key) is not None:
+                row[key] = source[key]
+        from_accounts.append(row)
+
+    # Import classic-only instances so both panels list the same machines.
+    for instance_id, user in by_instance.items():
+        if instance_id in seen:
+            continue
+        accounts.append(
+            {
+                "id": instance_id,
+                "name": str(user.get("name") or instance_id),
+                "access_key_id": str(user.get("ak") or ""),
+                "access_key_secret": str(user.get("sk") or ""),
+                "region": str(user.get("region") or ""),
+                "instance_id": instance_id,
+                "quota_gb": float(user.get("traffic_limit_gb") or 200),
+                "site": "cn" if str(user.get("site") or "") in ("cn", "china") else "global",
+                "ddns_enabled": bool(user.get("ddns_enabled", True)),
+                "billing_enabled": bool(user.get("billing_enabled", True)),
+                "group_ids": list(user.get("group_ids") or []),
+            }
+        )
+
+    # Classic-only rows stay as they are: dropping them would silently stop
+    # monitoring machines the operator configured before the scheduling panel
+    # existed. They are also mirrored into accounts above, so both panels
+    # list every instance.
+    classic_only = [
+        user
+        for instance_id, user in by_instance.items()
+        if instance_id not in seen
+    ]
+    config["users"] = from_accounts + classic_only
+    config["accounts"] = accounts
     return config
 
 
@@ -21130,8 +21336,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.0"
-LOCAL_RELEASE_ID = "2c7590a034db8e5226650b97fb876a6ab43f028c86cc0fcb5df6dc400214f35c"
+APP_VERSION = "1.8.1"
+LOCAL_RELEASE_ID = "5d0a0a9d3ff712eaf5c88589f31ba18e1e6c0fce4f01f374dd7f5df1edad5e98"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

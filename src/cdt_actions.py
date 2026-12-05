@@ -191,7 +191,6 @@ def account_public(account, cdt):
         "billing_balance": billing.get("balance"),
         "billing_balance_currency": billing.get("balance_currency") or "",
         "last_seen_at": account.get("last_seen_at"),
-        "stop_reason": str(account.get("stop_reason") or ""),
         "instance_type": str(account.get("instance_type") or ""),
         "zone_id": str(account.get("zone_id") or ""),
     }

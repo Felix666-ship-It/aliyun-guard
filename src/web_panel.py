@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -1252,6 +1252,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 result = web_actions.add_telegram_node(
                     self.server.guard, self._read_json()
                 )
+                self._json({"ok": True, "result": result})
+                return
+            if parts == ["api", "telegram", "nodes", "delete-all"]:
+                self._read_json()
+                result = web_actions.delete_all_telegram_nodes(self.server.guard)
                 self._json({"ok": True, "result": result})
                 return
             if (

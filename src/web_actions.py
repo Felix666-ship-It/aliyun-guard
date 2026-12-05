@@ -1317,6 +1317,41 @@ def _add_telegram_subscription(guard, data, subscription_url):
 
 
 @_config_transaction
+def delete_all_telegram_nodes(guard):
+    """Remove every saved Telegram node and its subscription in one call.
+
+    Node deletion used to be one-at-a-time; clearing a long list meant
+    clicking through each row. This drops the node list, the subscription and
+    its cached import, and falls back to a direct connection when the active
+    node was one of them.
+    """
+    config = guard.load_config()
+    telegram = config.setdefault("telegram", {})
+    nodes = guard.telegram_node_urls(telegram)
+    subscription_nodes = guard.telegram_subscription_node_urls(telegram)
+    total = len(nodes)
+    active = str(telegram.get("node_url", "") or "").strip()
+    was_node_mode = str(telegram.get("connection_mode", "") or "") == "node"
+
+    telegram["node_urls"] = []
+    telegram["subscription_node_urls"] = []
+    telegram["subscription_url"] = ""
+    telegram["subscription_last_refresh_epoch"] = 0
+    telegram["subscription_last_attempt_epoch"] = 0
+    telegram["node_url"] = ""
+    if was_node_mode:
+        telegram["connection_mode"] = "direct"
+    _save_config(guard, config)
+    if was_node_mode or active:
+        telegram_proxy.stop_node_proxy()
+    return {
+        "deleted_nodes": total,
+        "deleted_subscription_nodes": len(subscription_nodes),
+        "connection_mode": str(telegram.get("connection_mode", "direct")),
+        "was_node_mode": was_node_mode,
+    }
+
+
 def telegram_node_action(guard, index, action):
     config = guard.load_config()
     telegram = config.setdefault("telegram", {})

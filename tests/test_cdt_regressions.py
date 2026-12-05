@@ -20,6 +20,7 @@ import cdt_actions
 import cdt_engine as engine
 import cdt_panel
 import ddns
+import web_actions
 from test_cdt_panel import ConfigSandbox, base_config, make_account, make_domain
 
 
@@ -539,6 +540,152 @@ class LockReentrancyTests(unittest.TestCase):
         for line in source.splitlines():
             if "run_cdt_round" in line:
                 self.assertNotIn("cycle_lock", line)
+
+
+class AccountBridgeTests(unittest.TestCase):
+    """The scheduling panel edits accounts, the console reads users."""
+
+    def test_users_derived_from_accounts(self):
+        config = base_config(accounts=[make_account("a", quota_gb=300)])
+        config["users"] = []
+        with ConfigSandbox(config):
+            loaded = guard.load_config()
+        self.assertEqual(len(loaded["users"]), 1)
+        self.assertEqual(loaded["users"][0]["instance_id"], "i-a")
+        self.assertEqual(loaded["users"][0]["traffic_limit_gb"], 300)
+
+    def test_classic_only_instance_imported_into_accounts(self):
+        config = base_config(accounts=[])
+        config["users"] = [{
+            "name": "OLD", "ak": "ak-o", "sk": "sk-o", "region": "cn-hongkong",
+            "instance_id": "i-old", "traffic_limit_gb": 170,
+        }]
+        with ConfigSandbox(config):
+            loaded = guard.load_config()
+        self.assertTrue(any(a["instance_id"] == "i-old" for a in loaded["accounts"]))
+        imported = next(a for a in loaded["accounts"] if a["instance_id"] == "i-old")
+        self.assertEqual(imported["quota_gb"], 170)
+        # the classic row itself is untouched
+        self.assertEqual(len(loaded["users"]), 1)
+
+    def test_console_only_fields_survive(self):
+        config = base_config(accounts=[make_account("a")])
+        config["users"] = [{
+            "name": "A", "ak": "ak-a", "sk": "sk-a", "region": "cn-hongkong",
+            "instance_id": "i-a", "traffic_limit_gb": 200,
+            "actions_enabled": False, "paused": True, "instance_log_enabled": True,
+        }]
+        with ConfigSandbox(config):
+            row = guard.load_config()["users"][0]
+        self.assertFalse(row["actions_enabled"])
+        self.assertTrue(row["paused"])
+        self.assertTrue(row["instance_log_enabled"])
+
+    def test_bridge_is_idempotent(self):
+        config = base_config(accounts=[make_account("a")])
+        config["users"] = [{
+            "name": "A", "ak": "ak-a", "sk": "sk-a", "region": "cn-hongkong",
+            "instance_id": "i-a", "traffic_limit_gb": 200,
+        }]
+        with ConfigSandbox(config) as box:
+            guard.atomic_write_json(guard.CONFIG_FILE, guard.load_config(), mode=0o600)
+            first = guard.load_config()
+            second = guard.load_config()
+        self.assertEqual(len(first["users"]), len(second["users"]))
+        self.assertEqual(len(first["accounts"]), len(second["accounts"]))
+
+    def test_instance_added_in_console_reaches_accounts(self):
+        config = base_config(accounts=[])
+        config["users"] = []
+        with ConfigSandbox(config) as box:
+            current = guard.load_config()
+            current["users"] = [{
+                "name": "ADDED", "ak": "ak-x", "sk": "sk-x", "region": "cn-hongkong",
+                "instance_id": "i-added", "traffic_limit_gb": 150,
+            }]
+            guard.atomic_write_json(guard.CONFIG_FILE, current, mode=0o600)
+            reloaded = guard.load_config()
+        added = next(a for a in reloaded["accounts"] if a["instance_id"] == "i-added")
+        self.assertEqual(added["quota_gb"], 150)
+
+
+class BulkNodeDeleteTests(unittest.TestCase):
+    def _config(self):
+        config = base_config()
+        config["telegram"] = {
+            "bot_token": "t", "chat_id": "1", "timeout_seconds": 5, "retries": 3,
+            "connection_mode": "node", "node_url": "vless://a@1.1.1.1:443",
+            "node_urls": ["vless://a@1.1.1.1:443", "vmess://b", "trojan://d"],
+            "subscription_url": "https://sub.example/x",
+            "subscription_node_urls": ["trojan://d"],
+            "subscription_last_refresh_epoch": 111,
+        }
+        return config
+
+    def test_deletes_every_node_and_subscription(self):
+        with ConfigSandbox(self._config()) as box:
+            with mock.patch.object(web_actions.telegram_proxy, "stop_node_proxy") as stop:
+                before = len(guard.telegram_node_urls(guard.load_config()["telegram"]))
+                result = web_actions.delete_all_telegram_nodes(guard)
+            self.assertEqual(result["deleted_nodes"], before)
+            telegram = box.load()["telegram"]
+            self.assertEqual(telegram.get("node_urls"), [])
+            self.assertEqual(telegram.get("subscription_url"), "")
+            self.assertEqual(telegram.get("subscription_node_urls"), [])
+            self.assertEqual(telegram.get("node_url"), "")
+            self.assertEqual(telegram.get("connection_mode"), "direct")
+            self.assertEqual(telegram.get("subscription_last_refresh_epoch"), 0)
+            self.assertTrue(stop.called)
+
+    def test_no_op_when_already_empty(self):
+        config = base_config()
+        config["telegram"] = {"bot_token": "t", "chat_id": "1",
+                              "node_urls": [], "subscription_node_urls": []}
+        with ConfigSandbox(config):
+            result = web_actions.delete_all_telegram_nodes(guard)
+        self.assertEqual(result["deleted_nodes"], 0)
+        self.assertFalse(result["was_node_mode"])
+
+    def test_direct_mode_is_not_switched(self):
+        config = base_config()
+        config["telegram"] = {"bot_token": "t", "chat_id": "1",
+                              "connection_mode": "direct",
+                              "node_urls": ["vless://z@9.9.9.9:443"],
+                              "subscription_node_urls": []}
+        with ConfigSandbox(config) as box:
+            web_actions.delete_all_telegram_nodes(guard)
+            telegram = box.load()["telegram"]
+        self.assertEqual(telegram.get("connection_mode"), "direct")
+
+    def test_route_is_registered(self):
+        source = (ROOT / "src" / "web_panel.py").read_text(encoding="utf-8")
+        self.assertIn('["api", "telegram", "nodes", "delete-all"]', source)
+
+
+class UiMemoryTests(unittest.TestCase):
+    """The chosen interface survives a reload."""
+
+    def setUp(self):
+        self.html = (ROOT / "src" / "web_panel.html").read_text(encoding="utf-8")
+        self.js = (ROOT / "src" / "web_panel_cdt.js").read_text(encoding="utf-8")
+
+    def test_classic_console_reads_choice_first(self):
+        self.assertIn('localStorage.getItem("ag-ui")', self.html)
+        self.assertIn('location.replace("/cdt-panel")', self.html)
+
+    def test_redirect_does_not_overwrite_choice(self):
+        # The outbound page must not stamp "console" while being redirected.
+        self.assertIn("__agRedirecting", self.html)
+        idx = self.html.index('setItem("ag-ui", "console")')
+        guard_idx = self.html.index("__agRedirecting")
+        self.assertLess(guard_idx, idx)
+
+    def test_replica_records_itself(self):
+        self.assertIn('setItem("ag-ui", "cdt")', self.js)
+
+    def test_both_pages_have_cross_links(self):
+        self.assertIn('href="/cdt-panel"', self.html)
+        self.assertIn('href="/"', (ROOT / "src" / "web_panel_cdt.html").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
