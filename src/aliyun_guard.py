@@ -2898,11 +2898,13 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
 
     This is the single place that takes the cycle lock for flow scheduling, so
     callers (web, bot, CLI) must not wrap it again.
+
+    Refreshing is *not* gated on ``cdt.enabled``: reading traffic, status and
+    the public IP is what the panel displays, and a user who has not opted
+    into automatic switching still needs to see it. Only the switch/DNS work
+    is skipped when scheduling is off.
     """
     config = config or load_config()
-    cdt = cdt_engine.cdt_config(config)
-    if not cdt.get("enabled"):
-        return None
     with cycle_lock() as locked:
         if not locked:
             LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
@@ -2919,9 +2921,6 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
 def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
     """Scheduling body; the caller must already hold the cycle lock."""
     config = config or load_config()
-    cdt = cdt_engine.cdt_config(config)
-    if not cdt.get("enabled"):
-        return None
     state = load_state()
     now = started_at or dt.datetime.now().astimezone()
     if not cdt_interval_due(config, state, now, force=force):
@@ -2934,7 +2933,10 @@ def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_eve
             current["accounts"] = config.get("accounts", current.get("accounts", []))
             current["groups"] = config.get("groups", current.get("groups", []))
             current["domains"] = config.get("domains", current.get("domains", []))
-            current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+            # Only a real scheduling pass stamps the plan time; a refresh-only
+            # round (scheduling disabled) must not look like it planned.
+            if result and result.get("enabled"):
+                current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
             atomic_write_json(CONFIG_FILE, current, mode=0o600)
         save_state(state)
     if result and result.get("summary"):

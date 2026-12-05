@@ -10812,7 +10812,7 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
 CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
@@ -20829,11 +20829,13 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
 
     This is the single place that takes the cycle lock for flow scheduling, so
     callers (web, bot, CLI) must not wrap it again.
+
+    Refreshing is *not* gated on ``cdt.enabled``: reading traffic, status and
+    the public IP is what the panel displays, and a user who has not opted
+    into automatic switching still needs to see it. Only the switch/DNS work
+    is skipped when scheduling is off.
     """
     config = config or load_config()
-    cdt = cdt_engine.cdt_config(config)
-    if not cdt.get("enabled"):
-        return None
     with cycle_lock() as locked:
         if not locked:
             LOGGER.info("已有检测正在运行，本轮 CDT 调度跳过")
@@ -20850,9 +20852,6 @@ def run_cdt_round(config=None, started_at=None, dry_run=False, notify_events=Tru
 def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_events=True, force=False):
     """Scheduling body; the caller must already hold the cycle lock."""
     config = config or load_config()
-    cdt = cdt_engine.cdt_config(config)
-    if not cdt.get("enabled"):
-        return None
     state = load_state()
     now = started_at or dt.datetime.now().astimezone()
     if not cdt_interval_due(config, state, now, force=force):
@@ -20865,7 +20864,10 @@ def run_cdt_round_locked(config=None, started_at=None, dry_run=False, notify_eve
             current["accounts"] = config.get("accounts", current.get("accounts", []))
             current["groups"] = config.get("groups", current.get("groups", []))
             current["domains"] = config.get("domains", current.get("domains", []))
-            current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
+            # Only a real scheduling pass stamps the plan time; a refresh-only
+            # round (scheduling disabled) must not look like it planned.
+            if result and result.get("enabled"):
+                current["cdt_last_planned_at"] = now.isoformat(timespec="seconds")
             atomic_write_json(CONFIG_FILE, current, mode=0o600)
         save_state(state)
     if result and result.get("summary"):
@@ -21499,8 +21501,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.8.4"
-LOCAL_RELEASE_ID = "1e2a81f0682eee14827990d1ff648d939aae7a158d0887e13bb53abb5a55b436"
+APP_VERSION = "1.8.5"
+LOCAL_RELEASE_ID = "936b160a8f91c03ed4d1de369622d05813c3add146fa6264509b825c779234f3"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"

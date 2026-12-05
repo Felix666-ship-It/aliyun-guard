@@ -888,5 +888,47 @@ class ChartTooltipSingletonTests(unittest.TestCase):
         self.assertIn('href="/cdt-panel"', self.html)
 
 
+class RefreshWithoutSchedulingTests(unittest.TestCase):
+    """Reading traffic/status must not require opting into auto-switching."""
+
+    def _config(self):
+        config = base_config(accounts=[make_account("a")], domains=[])
+        config["cdt"]["enabled"] = False
+        config["cdt"]["check_interval_minutes"] = 1
+        config["cdt"]["daily_report_enabled"] = False
+        return config
+
+    def test_round_refreshes_even_when_disabled(self):
+        """`run_cdt_round` used to return immediately when cdt.enabled was
+        false, so the panel showed 未知 / 0 GB / no IP forever."""
+        with ConfigSandbox(self._config()) as box:
+            with mock.patch.object(cdt_panel, "client_for", lambda row, **kw: FakeCloud(row)):
+                result = guard.run_cdt_round(force=True, notify_events=False)
+            self.assertIsNotNone(result, "refresh round returned None")
+            self.assertFalse(result["enabled"])
+            stored = box.load()["accounts"][0]
+            self.assertEqual(stored.get("status"), "Running")
+            self.assertAlmostEqual(stored.get("traffic_gb"), 10.0)
+            self.assertTrue(stored.get("public_ip"))
+
+    def test_disabled_round_does_not_stamp_plan_time(self):
+        with ConfigSandbox(self._config()):
+            with mock.patch.object(cdt_panel, "client_for", lambda row, **kw: FakeCloud(row)):
+                guard.run_cdt_round(force=True, notify_events=False)
+            loaded = guard.load_config()
+        self.assertEqual(str(loaded.get("cdt_last_planned_at") or ""), "")
+
+    def test_payload_exposes_refreshed_values(self):
+        with ConfigSandbox(self._config()) as box:
+            with mock.patch.object(cdt_panel, "client_for", lambda row, **kw: FakeCloud(row)):
+                guard.run_cdt_round(force=True, notify_events=False)
+            payload = cdt_actions.payload(guard)
+        account = payload["accounts"][0]
+        self.assertEqual(account["status"], "Running")
+        self.assertIsNotNone(account["traffic_gb"])
+        self.assertTrue(account["public_ip"])
+        self.assertEqual(account["status_dot"], "green")
+
+
 if __name__ == "__main__":
     unittest.main()
