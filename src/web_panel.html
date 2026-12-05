@@ -448,6 +448,7 @@
       border-bottom: 1px solid var(--line);
     }
     .topbar-actions { display: flex; align-items: center; gap: 8px; }
+    a.icon-button { text-decoration: none; }
     /* Desktop keeps the brand in the sidebar; the topbar copy exists only for
        the narrow layout where the sidebar collapses. */
     .topbar .brand { display: none; }
@@ -1108,6 +1109,7 @@
           </div>
         </div>
         <button id="themeToggle" class="icon-button" type="button" title="切换明暗主题" aria-label="切换明暗主题"></button>
+        <a id="cdtPanelLink" class="icon-button" href="/cdt-panel" title="切换到 CDTPanel 界面" aria-label="切换到 CDTPanel 界面" data-icon="palette"></a>
         <button id="refreshButton" class="icon-button" type="button" title="刷新" aria-label="刷新" data-icon="refresh-cw"></button>
         <button id="logoutButton" class="icon-button" type="button" title="退出登录" aria-label="退出登录" data-icon="log-out"></button>
       </div>

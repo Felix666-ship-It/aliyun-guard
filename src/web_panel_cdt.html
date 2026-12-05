@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Aliyun Guard · CDT 调度面板</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232563eb' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      var theme = null, accent = null, view = null;
+      try {
+        theme = localStorage.getItem("ag-theme");
+        accent = localStorage.getItem("ag-accent");
+      } catch (_) {}
+      if (theme !== "light" && theme !== "dark") {
+        theme = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      if (!accent) accent = "deepblue";
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.dataset.accent = accent;
+    })();
+  </script>
+  <link rel="stylesheet" href="/web_panel_cdt.css">
+</head>
+<body>
+
+  <!-- 登录 -->
+  <section id="authView" class="auth-wrap" hidden>
+    <div class="card auth-card">
+      <div class="row" style="gap:12px;margin-bottom:14px">
+        <div class="brand-mark" id="authMark"></div>
+        <div><div style="font-weight:700;font-size:17px">Aliyun Guard</div><div class="muted" style="font-size:12px">CDT 调度面板</div></div>
+        <div class="spacer"></div>
+        <div class="theme-menu" id="authThemeMenu"></div>
+      </div>
+      <h2 class="auth-title">登录控制台</h2>
+      <p class="auth-sub">受保护的运维入口</p>
+      <form id="authForm">
+        <label class="req" for="authUser">用户名 *</label>
+        <input id="authUser" autocomplete="username" required>
+        <label class="req" for="authPass">密码 *</label>
+        <input id="authPass" type="password" autocomplete="current-password" required>
+        <div id="authError" class="auth-error"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:14px">
+          <button class="btn" type="submit" id="authSubmit">登录</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- 主体 -->
+  <div id="appView" class="app" hidden>
+    <header>
+      <div class="head-row">
+        <div class="brand-mark" id="brandMark"></div>
+        <div class="head-main">
+          <h1 id="siteName">Aliyun Guard</h1>
+          <p id="siteIntro">掌握账户流量、VPS 状态和域名分配。</p>
+        </div>
+        <div class="head-actions">
+          <div class="theme-menu" id="themeMenu"></div>
+          <div class="theme-menu" id="accentMenu"></div>
+          <a class="btn ghost lang-btn" href="/" title="返回经典控制台" aria-label="返回经典控制台">⌂</a>
+          <button class="btn ghost lang-btn" type="button" id="logoutBtn" title="退出登录">⏻</button>
+        </div>
+      </div>
+      <nav id="mainNav"></nav>
+    </header>
+
+    <div id="subTabs" class="subtabs" hidden></div>
+    <div id="noticeBox" class="notice" hidden></div>
+    <div id="tabBody"></div>
+
+    <footer>
+      <span id="footerText">Aliyun Guard</span>
+    </footer>
+  </div>
+
+  <div id="toasts"></div>
+
+  <!-- 通用对话框 -->
+  <div id="modalOverlay" class="modal-overlay" hidden>
+    <div class="modal" id="modalBox"></div>
+  </div>
+
+  <script src="/web_panel_cdt.js"></script>
+</body>
+</html>

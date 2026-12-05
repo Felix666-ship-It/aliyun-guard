@@ -410,5 +410,67 @@ class AppearanceTests(unittest.TestCase):
         self.assertIn("ALL PASS", result.stdout)
 
 
+class ReplicaUiTests(unittest.TestCase):
+    """The CDTPanel replica UI ships as its own page + assets."""
+
+    def setUp(self):
+        self.root = ROOT / "src"
+        self.html = (self.root / "web_panel_cdt.html").read_text(encoding="utf-8")
+        self.css = (self.root / "web_panel_cdt.css").read_text(encoding="utf-8")
+        self.js = (self.root / "web_panel_cdt.js").read_text(encoding="utf-8")
+
+    def test_five_tabs_and_subtabs(self):
+        for tab in ("dash", "accounts", "groups", "domains", "config"):
+            self.assertIn('["' + tab + '"', self.js)
+        for sub in ("settings", "account", "other", "notify", "logs"):
+            self.assertIn('["' + sub + '"', self.js)
+
+    def test_assets_served(self):
+        html = (ROOT / "src" / "web_panel.py").read_text(encoding="utf-8")
+        self.assertIn('parts == ["cdt-panel"]', html)
+        self.assertIn("web_panel_cdt.css", html)
+        self.assertIn("web_panel_cdt.js", html)
+
+    def test_css_has_theme_and_accent_axes(self):
+        self.assertIn('html[data-theme="dark"]', self.css)
+        self.assertIn('html[data-theme="light"]', self.css)
+        for accent in ("teal", "emerald", "deepblue", "warmsun", "nebula", "crimson"):
+            self.assertIn('html[data-accent="{}"]'.format(accent), self.css)
+
+    def test_hidden_attribute_wins_over_flex(self):
+        # .modal-overlay uses display:flex, which would otherwise defeat the
+        # hidden attribute and cover the whole page.
+        self.assertIn("[hidden] { display: none !important; }", self.css)
+
+    def test_js_syntax(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = ROOT / "tests" / "js" / "replica_syntax_check.js"
+        result = subprocess.run(
+            [node, str(script)], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SYNTAX OK", result.stdout)
+
+    def test_form_builders_are_complete(self):
+        """The account form must include its save button and all checkboxes."""
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = ROOT / "tests" / "js" / "replica_form_check.js"
+        result = subprocess.run(
+            [node, str(script)], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("FORMS OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

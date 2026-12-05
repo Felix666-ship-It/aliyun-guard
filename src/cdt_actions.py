@@ -121,6 +121,37 @@ def _save(guard, config):
 # ---------------------------------------------------------------------------
 
 
+_STATUS_DOTS = {
+    "Running": ("green", "在线"),
+    "Starting": ("green_pulse", "启动中"),
+    "Pending": ("green_pulse", "启动中"),
+    "Stopping": ("red_pulse", "停止中"),
+    "Stopped": ("red", "停机"),
+}
+
+
+def status_dot(account, evicted=False, threshold=None):
+    """Map an instance row to the panel's status dot + label pair.
+
+    The reference UI is built around colored dots, so the backend computes
+    them once instead of letting every view re-derive the mapping.
+    """
+    status = str(account.get("status") or "").strip()
+    if evicted:
+        return "gray", "已跳出"
+    if not account.get("ddns_enabled", True):
+        return "gray", "未参与"
+    dot, label = _STATUS_DOTS.get(status, ("gray", "未知"))
+    rate = account.get("traffic_percent")
+    if dot == "green" and threshold is not None and rate is not None:
+        try:
+            if float(rate) >= float(threshold) - 5:
+                return "yellow", "排队"
+        except (TypeError, ValueError):
+            pass
+    return dot, label
+
+
 def account_public(account, cdt):
     billing = account.get("billing") if isinstance(account.get("billing"), dict) else {}
     used = account.get("traffic_gb")
@@ -160,6 +191,9 @@ def account_public(account, cdt):
         "billing_balance": billing.get("balance"),
         "billing_balance_currency": billing.get("balance_currency") or "",
         "last_seen_at": account.get("last_seen_at"),
+        "stop_reason": str(account.get("stop_reason") or ""),
+        "instance_type": str(account.get("instance_type") or ""),
+        "zone_id": str(account.get("zone_id") or ""),
     }
 
 
@@ -210,8 +244,66 @@ def payload(guard):
     accounts = cdt_panel.configured_accounts(config)
     accounts_public = [account_public(account, cdt) for account in accounts]
     known = {item["id"] for item in accounts_public}
+    evicted_ids = [item for item in (cdt_state.get("evicted_ids") or []) if item in known]
+    evicted_set = set(evicted_ids)
+
+    # Status dots and pool totals: the reference UI is built around them, so
+    # they are computed here instead of being re-derived in every view.
+    groups = config.get("groups") or []
+    domains = config.get("domains") or []
+    members = {}
+    for group in groups:
+        name = str(group.get("name") or "")
+        members[name] = [
+            item["id"] for item in accounts_public if name in (item.get("group_ids") or [])
+        ]
+    total_used = 0.0
+    total_quota = 0.0
+    cost_totals = {}
+    for item in accounts_public:
+        if item.get("traffic_gb") is not None:
+            total_used += float(item["traffic_gb"])
+        if item.get("quota_gb"):
+            total_quota += float(item["quota_gb"])
+        currency = str(item.get("billing_currency") or "").strip()
+        cost = item.get("billing_cost")
+        if currency and cost is not None:
+            cost_totals[currency] = round(cost_totals.get(currency, 0.0) + float(cost), 6)
+    dot_map = {}
+    for item in accounts_public:
+        dot, label = status_dot(
+            item,
+            evicted=item["id"] in evicted_set,
+            threshold=item.get("protection_threshold_pct") or cdt["protection_threshold_pct"],
+        )
+        dot_map[item["id"]] = (dot, label)
+    for item in accounts_public:
+        dot, label = dot_map[item["id"]]
+        item["status_dot"] = dot
+        item["status_label"] = label
+        item["evicted"] = item["id"] in evicted_set
+        item["fallback_active"] = any(
+            str(domain.get("current_account_id") or "") == item["id"]
+            and domain.get("fallback_active")
+            for domain in domains
+        )
     return {
         "enabled": bool(cdt.get("enabled")),
+        "summary": {
+            "accounts": len(accounts_public),
+            "online": sum(1 for d, _l in dot_map.values() if d == "green"),
+            "starting": sum(1 for d, _l in dot_map.values() if d == "green_pulse"),
+            "queued": sum(1 for d, _l in dot_map.values() if d == "yellow"),
+            "stopped": sum(1 for d, _l in dot_map.values() if d in ("red", "red_pulse")),
+            "evicted": len(evicted_ids),
+            "idle": sum(1 for _l in dot_map.values() if _l == "未参与"),
+            "total_used_gb": round(total_used, 2),
+            "total_quota_gb": round(total_quota, 2),
+            "total_cost": cost_totals,
+            "groups": len(groups),
+            "domains": len(domains),
+            "members": members,
+        },
         "settings": {
             "switch_mode": cdt["switch_mode"],
             "quota_gb": cdt["quota_gb"],

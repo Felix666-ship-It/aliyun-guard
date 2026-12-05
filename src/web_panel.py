@@ -31,9 +31,16 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.8.0"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
+CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
+CDT_CSS_FILE = APP_DIR / "web_panel_cdt.css"
+CDT_JS_FILE = APP_DIR / "web_panel_cdt.js"
+STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+}
 PID_FILE = APP_DIR / "web-panel.pid"
 SUPERVISOR_LOCK_FILE = APP_DIR / "web-panel-supervisor.lock"
 DISABLED_FILE = APP_DIR / "disabled"
@@ -987,6 +994,28 @@ class PanelHandler(BaseHTTPRequestHandler):
         self._base_headers("text/html; charset=utf-8", len(body))
         self.wfile.write(body)
 
+    def _cdt_html(self):
+        """Serve the Alicloud ECS CDT Panel replica UI."""
+        try:
+            body = CDT_HTML_FILE.read_text(encoding="utf-8").encode("utf-8")
+        except OSError as exc:
+            raise WebPanelError("无法读取 CDTPanel 界面文件: {}".format(exc), 500)
+        self._base_headers("text/html; charset=utf-8", len(body))
+        self.wfile.write(body)
+
+    def _static(self, path):
+        """Serve the replica UI's stylesheet and script."""
+        target = {"/web_panel_cdt.css": CDT_CSS_FILE, "/web_panel_cdt.js": CDT_JS_FILE}.get(path)
+        if target is None:
+            raise WebPanelError("资源不存在", 404)
+        try:
+            body = target.read_bytes()
+        except OSError as exc:
+            raise WebPanelError("无法读取资源: {}".format(exc), 500)
+        suffix = target.suffix.lower()
+        self._base_headers(STATIC_TYPES.get(suffix, "text/plain; charset=utf-8"), len(body))
+        self.wfile.write(body)
+
     def _empty(self, status=204):
         self._base_headers("image/x-icon", 0, status)
 
@@ -1048,6 +1077,12 @@ class PanelHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             parts = self._route_parts()
+            if parts in (["web_panel_cdt.css"], ["web_panel_cdt.js"]):
+                self._static("/" + parts[0])
+                return
+            if parts == ["cdt-panel"]:
+                self._cdt_html()
+                return
             if not parts or parts == ["index.html"]:
                 self._html()
                 return

@@ -6507,6 +6507,37 @@ def _save(guard, config):
 # ---------------------------------------------------------------------------
 
 
+_STATUS_DOTS = {
+    "Running": ("green", "在线"),
+    "Starting": ("green_pulse", "启动中"),
+    "Pending": ("green_pulse", "启动中"),
+    "Stopping": ("red_pulse", "停止中"),
+    "Stopped": ("red", "停机"),
+}
+
+
+def status_dot(account, evicted=False, threshold=None):
+    """Map an instance row to the panel's status dot + label pair.
+
+    The reference UI is built around colored dots, so the backend computes
+    them once instead of letting every view re-derive the mapping.
+    """
+    status = str(account.get("status") or "").strip()
+    if evicted:
+        return "gray", "已跳出"
+    if not account.get("ddns_enabled", True):
+        return "gray", "未参与"
+    dot, label = _STATUS_DOTS.get(status, ("gray", "未知"))
+    rate = account.get("traffic_percent")
+    if dot == "green" and threshold is not None and rate is not None:
+        try:
+            if float(rate) >= float(threshold) - 5:
+                return "yellow", "排队"
+        except (TypeError, ValueError):
+            pass
+    return dot, label
+
+
 def account_public(account, cdt):
     billing = account.get("billing") if isinstance(account.get("billing"), dict) else {}
     used = account.get("traffic_gb")
@@ -6546,6 +6577,9 @@ def account_public(account, cdt):
         "billing_balance": billing.get("balance"),
         "billing_balance_currency": billing.get("balance_currency") or "",
         "last_seen_at": account.get("last_seen_at"),
+        "stop_reason": str(account.get("stop_reason") or ""),
+        "instance_type": str(account.get("instance_type") or ""),
+        "zone_id": str(account.get("zone_id") or ""),
     }
 
 
@@ -6596,8 +6630,66 @@ def payload(guard):
     accounts = cdt_panel.configured_accounts(config)
     accounts_public = [account_public(account, cdt) for account in accounts]
     known = {item["id"] for item in accounts_public}
+    evicted_ids = [item for item in (cdt_state.get("evicted_ids") or []) if item in known]
+    evicted_set = set(evicted_ids)
+
+    # Status dots and pool totals: the reference UI is built around them, so
+    # they are computed here instead of being re-derived in every view.
+    groups = config.get("groups") or []
+    domains = config.get("domains") or []
+    members = {}
+    for group in groups:
+        name = str(group.get("name") or "")
+        members[name] = [
+            item["id"] for item in accounts_public if name in (item.get("group_ids") or [])
+        ]
+    total_used = 0.0
+    total_quota = 0.0
+    cost_totals = {}
+    for item in accounts_public:
+        if item.get("traffic_gb") is not None:
+            total_used += float(item["traffic_gb"])
+        if item.get("quota_gb"):
+            total_quota += float(item["quota_gb"])
+        currency = str(item.get("billing_currency") or "").strip()
+        cost = item.get("billing_cost")
+        if currency and cost is not None:
+            cost_totals[currency] = round(cost_totals.get(currency, 0.0) + float(cost), 6)
+    dot_map = {}
+    for item in accounts_public:
+        dot, label = status_dot(
+            item,
+            evicted=item["id"] in evicted_set,
+            threshold=item.get("protection_threshold_pct") or cdt["protection_threshold_pct"],
+        )
+        dot_map[item["id"]] = (dot, label)
+    for item in accounts_public:
+        dot, label = dot_map[item["id"]]
+        item["status_dot"] = dot
+        item["status_label"] = label
+        item["evicted"] = item["id"] in evicted_set
+        item["fallback_active"] = any(
+            str(domain.get("current_account_id") or "") == item["id"]
+            and domain.get("fallback_active")
+            for domain in domains
+        )
     return {
         "enabled": bool(cdt.get("enabled")),
+        "summary": {
+            "accounts": len(accounts_public),
+            "online": sum(1 for d, _l in dot_map.values() if d == "green"),
+            "starting": sum(1 for d, _l in dot_map.values() if d == "green_pulse"),
+            "queued": sum(1 for d, _l in dot_map.values() if d == "yellow"),
+            "stopped": sum(1 for d, _l in dot_map.values() if d in ("red", "red_pulse")),
+            "evicted": len(evicted_ids),
+            "idle": sum(1 for _l in dot_map.values() if _l == "未参与"),
+            "total_used_gb": round(total_used, 2),
+            "total_quota_gb": round(total_quota, 2),
+            "total_cost": cost_totals,
+            "groups": len(groups),
+            "domains": len(domains),
+            "members": members,
+        },
         "settings": {
             "switch_mode": cdt["switch_mode"],
             "quota_gb": cdt["quota_gb"],
@@ -10680,9 +10772,16 @@ except ImportError:  # pragma: no cover - cron supervision runs on Linux
     fcntl = None
 
 
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.8.0"
 APP_DIR = Path(os.environ.get("ALIYUN_GUARD_HOME", Path(__file__).resolve().parent))
 HTML_FILE = APP_DIR / "web_panel.html"
+CDT_HTML_FILE = APP_DIR / "web_panel_cdt.html"
+CDT_CSS_FILE = APP_DIR / "web_panel_cdt.css"
+CDT_JS_FILE = APP_DIR / "web_panel_cdt.js"
+STATIC_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+}
 PID_FILE = APP_DIR / "web-panel.pid"
 SUPERVISOR_LOCK_FILE = APP_DIR / "web-panel-supervisor.lock"
 DISABLED_FILE = APP_DIR / "disabled"
@@ -11636,6 +11735,28 @@ class PanelHandler(BaseHTTPRequestHandler):
         self._base_headers("text/html; charset=utf-8", len(body))
         self.wfile.write(body)
 
+    def _cdt_html(self):
+        """Serve the Alicloud ECS CDT Panel replica UI."""
+        try:
+            body = CDT_HTML_FILE.read_text(encoding="utf-8").encode("utf-8")
+        except OSError as exc:
+            raise WebPanelError("无法读取 CDTPanel 界面文件: {}".format(exc), 500)
+        self._base_headers("text/html; charset=utf-8", len(body))
+        self.wfile.write(body)
+
+    def _static(self, path):
+        """Serve the replica UI's stylesheet and script."""
+        target = {"/web_panel_cdt.css": CDT_CSS_FILE, "/web_panel_cdt.js": CDT_JS_FILE}.get(path)
+        if target is None:
+            raise WebPanelError("资源不存在", 404)
+        try:
+            body = target.read_bytes()
+        except OSError as exc:
+            raise WebPanelError("无法读取资源: {}".format(exc), 500)
+        suffix = target.suffix.lower()
+        self._base_headers(STATIC_TYPES.get(suffix, "text/plain; charset=utf-8"), len(body))
+        self.wfile.write(body)
+
     def _empty(self, status=204):
         self._base_headers("image/x-icon", 0, status)
 
@@ -11697,6 +11818,12 @@ class PanelHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             parts = self._route_parts()
+            if parts in (["web_panel_cdt.css"], ["web_panel_cdt.js"]):
+                self._static("/" + parts[0])
+                return
+            if parts == ["cdt-panel"]:
+                self._cdt_html()
+                return
             if not parts or parts == ["index.html"]:
                 self._html()
                 return
@@ -12836,6 +12963,7 @@ __AG_WEB_PY_EOF__
       border-bottom: 1px solid var(--line);
     }
     .topbar-actions { display: flex; align-items: center; gap: 8px; }
+    a.icon-button { text-decoration: none; }
     /* Desktop keeps the brand in the sidebar; the topbar copy exists only for
        the narrow layout where the sidebar collapses. */
     .topbar .brand { display: none; }
@@ -13496,6 +13624,7 @@ __AG_WEB_PY_EOF__
           </div>
         </div>
         <button id="themeToggle" class="icon-button" type="button" title="切换明暗主题" aria-label="切换明暗主题"></button>
+        <a id="cdtPanelLink" class="icon-button" href="/cdt-panel" title="切换到 CDTPanel 界面" aria-label="切换到 CDTPanel 界面" data-icon="palette"></a>
         <button id="refreshButton" class="icon-button" type="button" title="刷新" aria-label="刷新" data-icon="refresh-cw"></button>
         <button id="logoutButton" class="icon-button" type="button" title="退出登录" aria-label="退出登录" data-icon="log-out"></button>
       </div>
@@ -15719,6 +15848,1884 @@ __AG_WEB_PY_EOF__
 </body>
 </html>
 __AG_WEB_HTML_EOF__
+    cat > "$APP_DIR/web_panel_cdt.html" <<'__AG_WEB_CDT_HTML_EOF__'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Aliyun Guard · CDT 调度面板</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232563eb' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 9L9 3l-3 9H2'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      var theme = null, accent = null, view = null;
+      try {
+        theme = localStorage.getItem("ag-theme");
+        accent = localStorage.getItem("ag-accent");
+      } catch (_) {}
+      if (theme !== "light" && theme !== "dark") {
+        theme = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      if (!accent) accent = "deepblue";
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.dataset.accent = accent;
+    })();
+  </script>
+  <link rel="stylesheet" href="/web_panel_cdt.css">
+</head>
+<body>
+
+  <!-- 登录 -->
+  <section id="authView" class="auth-wrap" hidden>
+    <div class="card auth-card">
+      <div class="row" style="gap:12px;margin-bottom:14px">
+        <div class="brand-mark" id="authMark"></div>
+        <div><div style="font-weight:700;font-size:17px">Aliyun Guard</div><div class="muted" style="font-size:12px">CDT 调度面板</div></div>
+        <div class="spacer"></div>
+        <div class="theme-menu" id="authThemeMenu"></div>
+      </div>
+      <h2 class="auth-title">登录控制台</h2>
+      <p class="auth-sub">受保护的运维入口</p>
+      <form id="authForm">
+        <label class="req" for="authUser">用户名 *</label>
+        <input id="authUser" autocomplete="username" required>
+        <label class="req" for="authPass">密码 *</label>
+        <input id="authPass" type="password" autocomplete="current-password" required>
+        <div id="authError" class="auth-error"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:14px">
+          <button class="btn" type="submit" id="authSubmit">登录</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- 主体 -->
+  <div id="appView" class="app" hidden>
+    <header>
+      <div class="head-row">
+        <div class="brand-mark" id="brandMark"></div>
+        <div class="head-main">
+          <h1 id="siteName">Aliyun Guard</h1>
+          <p id="siteIntro">掌握账户流量、VPS 状态和域名分配。</p>
+        </div>
+        <div class="head-actions">
+          <div class="theme-menu" id="themeMenu"></div>
+          <div class="theme-menu" id="accentMenu"></div>
+          <a class="btn ghost lang-btn" href="/" title="返回经典控制台" aria-label="返回经典控制台">⌂</a>
+          <button class="btn ghost lang-btn" type="button" id="logoutBtn" title="退出登录">⏻</button>
+        </div>
+      </div>
+      <nav id="mainNav"></nav>
+    </header>
+
+    <div id="subTabs" class="subtabs" hidden></div>
+    <div id="noticeBox" class="notice" hidden></div>
+    <div id="tabBody"></div>
+
+    <footer>
+      <span id="footerText">Aliyun Guard</span>
+    </footer>
+  </div>
+
+  <div id="toasts"></div>
+
+  <!-- 通用对话框 -->
+  <div id="modalOverlay" class="modal-overlay" hidden>
+    <div class="modal" id="modalBox"></div>
+  </div>
+
+  <script src="/web_panel_cdt.js"></script>
+</body>
+</html>
+__AG_WEB_CDT_HTML_EOF__
+    cat > "$APP_DIR/web_panel_cdt.css" <<'__AG_WEB_CDT_CSS_EOF__'
+/* Alicloud ECS CDT Panel — replica theme.
+ *
+ * Ported from the reference project's styles.css so the layout, spacing and
+ * component shapes match: frosted cards on a flat canvas, accent used only
+ * for borders and emphasis, three-column stat grids, card/list dual views.
+ *
+ * Themes: html[data-theme="dark|light"], accents: html[data-accent="..."],
+ * both set by the shared appearance switcher in the page script.
+ */
+
+:root {
+  --accent: #2563eb;
+  --accent-2: #3b82f6;
+  --green: #34a853;
+  --red: #ea4335;
+  --dot-blue: #4285f4;
+  --dot-green: #34a853;
+  --dot-yellow: #fbbc04;
+  --dot-red: #ea4335;
+  --dot-gray: #9aa0a6;
+  --radius: 12px;
+  --radius-s: 8px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+}
+
+html[data-accent="teal"] { --accent: #0d9488; --accent-2: #14b8a6; }
+html[data-accent="emerald"] { --accent: #10b981; --accent-2: #34d399; }
+html[data-accent="deepblue"] { --accent: #3b82f6; --accent-2: #60a5fa; }
+html[data-accent="warmsun"] { --accent: #f97316; --accent-2: #fbbf24; }
+html[data-accent="nebula"] { --accent: #8b5cf6; --accent-2: #a78bfa; }
+html[data-accent="crimson"] { --accent: #ef4444; --accent-2: #f87171; }
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1220;
+  --card: rgba(71, 85, 105, .5);
+  --card2: rgba(71, 85, 105, .34);
+  --card-solid: rgb(71, 85, 105);
+  --border: rgba(148, 163, 184, .35);
+  --text: #e6edf7;
+  --muted: #8ea0bf;
+  --input: rgba(11, 21, 38, .55);
+  --seg-off: #9aa0a6;
+  --blur: blur(14px) saturate(1.2);
+}
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --card: rgba(255, 255, 255, .3);
+  --card2: rgba(255, 255, 255, .55);
+  --card-solid: #ffffff;
+  --border: rgba(37, 99, 235, .25);
+  --text: #0f172a;
+  --muted: #64748b;
+  --input: rgba(255, 255, 255, .75);
+  --seg-off: #9aa0a6;
+  --blur: blur(14px) saturate(1.2);
+}
+
+* { box-sizing: border-box; }
+/* 显式处理 hidden：.modal-overlay 等设置了 display:flex，会盖掉浏览器默认的
+   [hidden]{display:none}，导致未打开的对话框整层罩住页面。 */
+[hidden] { display: none !important; }
+html { min-width: 320px; background: var(--bg); }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  background: var(--bg);
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: #7aa5ff; }
+html[data-theme="light"] a { color: #1d4ed8; }
+
+/* ---------- shell ---------- */
+.app { max-width: 1200px; margin: 0 auto; padding: 0 20px 60px; }
+header {
+  position: sticky;
+  top: 0;
+  z-index: 55;
+  background: var(--bg);
+  padding-top: 16px;
+  padding-bottom: 12px;
+}
+@supports (position: -webkit-sticky) {
+  header { position: -webkit-sticky; }
+}
+.head-row { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.head-main { min-width: 0; flex: 1 1 auto; }
+header h1 { font-size: 32px; margin: 0 0 4px; line-height: 1.15; }
+header p { color: var(--muted); margin: 0 0 12px; }
+.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.brand-mark {
+  width: 48px; height: 48px; flex: none;
+  display: grid; place-items: center;
+  border-radius: 12px;
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+}
+
+/* ---------- nav ---------- */
+nav { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 20px; }
+header nav { margin-bottom: 0; }
+nav button {
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 8px 14px;
+  cursor: pointer;
+  font: inherit;
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+}
+nav button:hover { font-weight: 600; border-color: var(--accent); }
+nav button.active { border: 2px solid var(--accent); font-weight: 600; padding: 7px 13px; }
+
+.subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 16px; flex-wrap: wrap; }
+.subtabs button {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  padding: 10px 20px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+}
+.subtabs button:hover { color: var(--text); font-weight: 600; border-color: var(--accent); }
+.subtabs button.active { border: 2px solid var(--accent); padding: 9px 19px; font-weight: 600; color: var(--text); }
+
+/* ---------- cards ---------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  margin-bottom: 16px;
+  backdrop-filter: var(--blur);
+  -webkit-backdrop-filter: var(--blur);
+}
+.card h2 { margin: 0 0 4px; font-size: 18px; }
+.card h3 { margin: 0 0 8px; font-size: 16px; }
+.muted { color: var(--muted); font-size: 13px; }
+
+.dash-overview { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+.dash-overview .card { margin-bottom: 0; min-width: 0; }
+.dash-overview .card h3 { font-weight: 400; }
+.dash-overview .dash-blue:hover, .dash-overview .dash-blue.selected { border-color: var(--dot-blue); }
+.dash-overview .dash-green:hover, .dash-overview .dash-green.selected { border-color: var(--dot-green); }
+.dash-overview .dash-yellow:hover, .dash-overview .dash-yellow.selected { border-color: var(--dot-yellow); }
+.dash-overview .dash-red:hover, .dash-overview .dash-red.selected { border-color: var(--dot-red); }
+
+.grid2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+@media (min-width: 801px) { .grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.big { font-size: 14px; font-weight: 700; }
+.big .plain { font-weight: 400; }
+.big small { font-size: 14px; color: var(--muted); font-weight: 400; }
+
+/* ---------- status dots ---------- */
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dot-green); margin-right: 6px; vertical-align: middle; }
+.dot.green { background: var(--dot-green); }
+.dot.yellow { background: var(--dot-yellow); }
+.dot.gray { background: var(--dot-gray); }
+.dot.red { background: var(--dot-red); }
+.dot-pulse { animation: dotPulse 1.2s ease-in-out infinite; }
+.dot-pulse-red { animation: dotPulseRed 1.2s ease-in-out infinite; }
+@keyframes dotPulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(52, 168, 83, .7); }
+  50% { opacity: .55; box-shadow: 0 0 0 3px rgba(52, 168, 83, 0); }
+}
+@keyframes dotPulseRed {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(234, 67, 53, .7); }
+  50% { opacity: .55; box-shadow: 0 0 0 3px rgba(234, 67, 53, 0); }
+}
+
+/* ---------- pills ---------- */
+.pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; background: #123524; color: #34a853; }
+html[data-theme="light"] .pill { background: #dcfce7; color: #15803d; }
+.pill.gray { background: #1e293b; color: #9aa0a6; }
+html[data-theme="light"] .pill.gray { background: #e2e8f0; color: #64748b; }
+.pill.blue { background: #172554; color: #93c5fd; }
+html[data-theme="light"] .pill.blue { background: #dbeafe; color: #1d4ed8; }
+.pill.red { background: #3f1d1d; color: #fca5a5; }
+html[data-theme="light"] .pill.red { background: #fee2e2; color: #b91c1c; }
+.pill.st-green { color: #34a853; background: rgba(52, 168, 83, .14); }
+.pill.st-yellow { color: #fbbc04; background: rgba(251, 188, 4, .14); }
+.pill.st-red { color: #ea4335; background: rgba(234, 67, 53, .14); }
+.pill.st-gray { color: #9aa0a6; background: rgba(154, 160, 166, .14); }
+html[data-theme="light"] .pill.st-green { color: #34a853; background: rgba(52, 168, 83, .14); }
+html[data-theme="light"] .pill.st-yellow { color: #fbbc04; background: rgba(251, 188, 4, .14); }
+html[data-theme="light"] .pill.st-red { color: #ea4335; background: rgba(234, 67, 53, .14); }
+html[data-theme="light"] .pill.st-gray { color: #9aa0a6; background: rgba(154, 160, 166, .14); }
+
+/* ---------- tables ---------- */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 13px; }
+.overview-table th, .overview-table td { padding: 14px 12px; }
+.domains-table th, .domains-table td { padding: 14px 12px; }
+.overview-table, .accounts-table { border-spacing: 0 8px; }
+.overview-table tbody td, .accounts-table tbody td {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+.overview-table tbody td:first-child, .accounts-table tbody td:first-child {
+  border-left: 1px solid var(--border);
+  border-radius: 10px 0 0 10px;
+}
+.overview-table tbody td:last-child, .accounts-table tbody td:last-child {
+  border-right: 1px solid var(--border);
+  border-radius: 0 10px 10px 0;
+}
+.overview-table td, .accounts-table td { font-weight: 700; }
+.accounts-table td:first-child, .accounts-table td:last-child, table td[colspan] { font-weight: 400; }
+.overview-table td:nth-child(2), .overview-table td:nth-child(4),
+.overview-table td:nth-child(5), .overview-table td:nth-child(7),
+.accounts-table td:nth-child(4), .accounts-table td:nth-child(6),
+.accounts-table td:nth-child(7), .accounts-table td:nth-child(9) { font-weight: 400; }
+.overview-table tbody tr, .accounts-table tbody tr { transition: transform .15s ease; cursor: pointer; }
+.overview-table tbody tr:hover, .overview-table tbody tr.selected,
+.accounts-table tbody tr:hover, .accounts-table tbody tr.selected { transform: scale(1.02); }
+.overview-table tbody tr:hover td, .overview-table tbody tr.selected td,
+.accounts-table tbody tr:hover td, .accounts-table tbody tr.selected td { border-color: var(--accent); }
+
+/* ---------- server card ---------- */
+.server-card {
+  transition: transform .15s ease, border-color .15s ease, box-shadow .15s ease;
+  cursor: pointer;
+}
+.server-card:hover, .server-card.selected {
+  transform: scale(1.03);
+  border-color: var(--accent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  position: relative;
+  z-index: 1;
+}
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.server-card-head { justify-content: space-between; align-items: flex-start; flex-wrap: nowrap; }
+.server-card-body { margin-top: 10px; }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; margin-top: 12px; }
+.stat { font-size: 14px; min-width: 0; }
+.stat > span { display: block; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.stat b { font-size: 14px; font-weight: 700; overflow-wrap: anywhere; white-space: nowrap; }
+.spacer { flex: 1; }
+.card-actions { margin-left: auto; flex: none; }
+.list-actions { flex-wrap: nowrap; white-space: nowrap; }
+.list-actions > * { flex: none; }
+
+/* ---------- buttons ---------- */
+.btn {
+  background: transparent;
+  color: var(--text);
+  border: 2px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 7px 14px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+}
+.btn:hover { font-weight: 600; border-color: var(--accent); }
+.btn.ghost { background: transparent; border: 1px solid var(--border); }
+.btn.ghost:hover { font-weight: 600; border-color: var(--accent); }
+.btn:disabled { opacity: .5; cursor: default; }
+.btn-sm { padding: 5px 10px; font-size: 13px; }
+a.btn { text-decoration: none; }
+.btn.theme-btn, .btn.lang-btn {
+  width: 30px; height: 30px; min-height: 30px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 10px;
+}
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0;
+  background: transparent;
+  border: 1px solid var(--seg-off);
+  border-radius: var(--radius-s);
+  color: var(--text);
+  cursor: pointer;
+}
+.icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+.icon-btn:disabled { opacity: .45; cursor: default; }
+.icon-btn.danger { color: #ea4335; }
+.icon-btn.danger:hover { border-color: #ea4335; color: #ea4335; background: rgba(234, 67, 53, .08); }
+.icon-btn.blue { color: #2563eb; }
+.icon-btn.blue:hover { border-color: #2563eb; color: #2563eb; background: rgba(37, 99, 235, .08); }
+.btn, .seg button, .icon-btn, nav button, .subtabs button, .theme-card { transition: transform .15s ease; }
+.btn:hover:not(:disabled), .seg button:hover:not(:disabled), .icon-btn:hover:not(:disabled),
+nav button:hover:not(:disabled), .subtabs button:hover:not(:disabled),
+.theme-card:hover:not(:disabled) { transform: scale(1.08); }
+
+/* ---------- forms ---------- */
+input, select, textarea {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 9px 12px;
+  font: inherit;
+  font-size: 14px;
+  width: 100%;
+}
+label { display: block; font-size: 14px; color: var(--muted); margin: 12px 0 4px; }
+label.req { font-weight: 700; color: var(--text); }
+label.lbl { font-weight: 700; color: var(--text); }
+.form2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; }
+@media (max-width: 800px) { .form2 { grid-template-columns: 1fr; } }
+.check { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+.check input { width: auto; }
+
+/* ---------- segmented control ---------- */
+.seg { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.seg button {
+  background: transparent;
+  border: 1px solid var(--seg-off);
+  color: var(--muted);
+  border-radius: 10px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+}
+.seg button.seg-on { border: 2px solid var(--accent); padding: 7px 15px; font-weight: 600; color: var(--text); }
+.seg button:hover { font-weight: 600; border-color: var(--accent); }
+.seg-sub { display: block; font-size: 12px; color: var(--muted); font-weight: 400; }
+
+/* ---------- view toggle ---------- */
+.view-toggle {
+  background: transparent;
+  border: 1px solid var(--seg-off);
+  color: var(--muted);
+  border-radius: 10px;
+  padding: 8px 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform .15s ease;
+}
+.view-toggle:hover { transform: scale(1.08); font-weight: 600; border-color: var(--accent); }
+.view-toggle-list { border: 2px solid var(--accent); padding: 7px 9px; font-weight: 600; color: var(--accent); }
+
+.switch { width: 44px; height: 24px; border-radius: 999px; border: none; background: #cbd5e1; position: relative; cursor: pointer; padding: 0; flex: none; transition: background .2s; }
+.switch.on { background: var(--accent); }
+.switch-knob { position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: left .2s; }
+.switch.on .switch-knob { left: 22px; }
+html[data-theme="dark"] .switch { background: #475569; }
+html[data-theme="dark"] .switch.on { background: var(--accent); }
+
+/* ---------- notice / report ---------- */
+.notice {
+  background: rgba(23, 37, 84, .5);
+  border: 1px solid #1e3a8a;
+  border-radius: 10px;
+  padding: 12px 16px;
+  color: #bfdbfe;
+  font-size: 14px;
+  margin-bottom: 16px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+html[data-theme="light"] .notice { background: rgba(219, 234, 254, .7); border-color: rgba(37, 99, 235, .3); color: #1e40af; }
+.report-card { background: var(--card2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; max-width: 100%; overflow-wrap: break-word; }
+.report-title { font-size: 16px; font-weight: 700; line-height: 1.5; }
+.report-date { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.report-body { font-size: 14px; line-height: 1.6; white-space: pre-line; }
+pre {
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  padding: 12px;
+  overflow: auto;
+  font-size: 12px;
+  max-height: 380px;
+  font-family: var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- modal ---------- */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, .45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 200;
+  padding: 20px;
+}
+.modal {
+  background: rgba(255, 255, 255, .62);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  width: min(600px, 100%);
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+}
+html[data-theme="dark"] .modal { background: rgba(51, 65, 85, .92); }
+.modal h3 { margin: 0 0 12px; font-size: 17px; }
+.modal .form2 { margin-top: 4px; }
+
+/* ---------- menus ---------- */
+.menu-backdrop { position: fixed; inset: 0; z-index: 40; }
+.menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 41;
+  min-width: 190px;
+  background: var(--bg);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  padding: 6px;
+}
+.menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 10px;
+  background: none; border: none; border-radius: var(--radius-s);
+  color: var(--text); font: inherit; font-size: 14px; cursor: pointer; text-align: left;
+}
+.menu button:hover { background: var(--card2); }
+.menu button.sel { border: 2px solid var(--accent); font-weight: 600; padding: 6px 8px; }
+.menu-swatch { width: 16px; height: 16px; border-radius: 50%; flex: none; }
+.menu-check { margin-left: auto; font-weight: 700; }
+.menu-ico { display: flex; color: inherit; }
+.theme-menu { position: relative; }
+
+/* ---------- theme cards ---------- */
+.theme-grid { display: flex; gap: 12px; flex-wrap: wrap; }
+.theme-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 110px;
+  font: inherit;
+  color: var(--text);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.theme-card.sel { border: 2px solid var(--accent); padding: 9px; }
+.theme-card:hover { border-color: var(--accent); }
+.theme-swatch { display: block; height: 44px; border-radius: var(--radius-s); position: relative; margin-bottom: 8px; }
+.theme-check { position: absolute; top: 4px; right: 4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; color: #111; font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.theme-name { display: block; font-weight: 600; }
+.theme-en { display: block; color: var(--muted); font-size: 12px; }
+
+/* ---------- toast ---------- */
+.toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 300;
+  display: flex; align-items: center; gap: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 16px;
+  color: var(--accent);
+  font-size: 14px;
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .18);
+  max-width: min(420px, calc(100vw - 40px));
+}
+.toast.error { color: #ea4335; }
+
+/* ---------- footer ---------- */
+footer {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+body { padding-bottom: 56px; }
+
+/* ---------- login ---------- */
+.auth-wrap { min-height: 100vh; display: grid; place-items: center; padding: 40px 20px; }
+.auth-card { width: min(420px, 100%); }
+.auth-title { font-size: 26px; font-weight: 700; margin: 0 0 4px; }
+.auth-sub { color: var(--muted); margin: 0 0 18px; }
+.auth-error { color: #ea4335; font-size: 13px; min-height: 18px; margin-top: 8px; }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1080px) {
+  .dash-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 980px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  header h1 { font-size: 26px; }
+}
+@media (max-width: 640px) {
+  .app { padding: 0 14px 60px; }
+  .dash-overview { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: 1fr 1fr; }
+  .form2 { grid-template-columns: 1fr; }
+  .modal { width: 100%; }
+}
+__AG_WEB_CDT_CSS_EOF__
+    cat > "$APP_DIR/web_panel_cdt.js" <<'__AG_WEB_CDT_JS_EOF__'
+/* Alicloud ECS CDT Panel — replica UI logic.
+ *
+ * Five tabs mirroring the reference project: 运行概览 / 实例管理 / 分组管理 /
+ * 域名管理 / 设置（含 5 个子标签）. Card and list views, status dots,
+ * accent/theme menus, auto-save settings, inline editing.
+ */
+(function () {
+  "use strict";
+
+  var TABS = [
+    ["dash", "运行概览"],
+    ["accounts", "实例管理"],
+    ["groups", "分组管理"],
+    ["domains", "域名管理"],
+    ["config", "设置"],
+  ];
+  var SUB_TABS = [
+    ["settings", "全局设置"],
+    ["account", "账号设置"],
+    ["other", "站点设置"],
+    ["notify", "通知设置"],
+    ["logs", "日志统计"],
+  ];
+  var ACCENTS = [
+    { id: "teal", zh: "青碧", en: "Teal", color: "#0d9488" },
+    { id: "emerald", zh: "森之韵", en: "Emerald", color: "#10b981" },
+    { id: "deepblue", zh: "深海谧", en: "Deep Blue", color: "#3b82f6" },
+    { id: "warmsun", zh: "暖阳橘", en: "Warm Sun", color: "#f97316" },
+    { id: "nebula", zh: "紫微星", en: "Nebula", color: "#8b5cf6" },
+    { id: "crimson", zh: "绯红月", en: "Crimson", color: "#ef4444" },
+  ];
+  var SECRET_MASK = "********";
+
+  var state = {
+    csrf: null,
+    tab: "dash",
+    subTab: "settings",
+    dashSort: null,
+    viewMode: "card",
+    acctViewMode: "card",
+    selected: null,
+    data: null,
+    sites: null,
+    dashboard: null,
+    timer: null,
+    editingDomain: null,
+    editingAccount: null,
+    modal: null,
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(v) {
+    return String(v == null ? "" : v).replace(/[&<>'"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c];
+    });
+  }
+  function fmtGb(v) {
+    if (v == null || isNaN(v)) return "—";
+    var n = Number(v);
+    return n.toFixed(2).replace(/\.00$/, "");
+  }
+  function fmtNum(v) {
+    return Number.isInteger(Number(v)) ? String(v) : Number(v).toFixed(2);
+  }
+  function fmtCost(v, cur) {
+    if (v == null || v === "") return "—";
+    var n = Number(v);
+    if (isNaN(n)) return "—";
+    var symbol = cur === "CNY" ? "¥" : cur === "USD" ? "$" : "";
+    return symbol + n.toFixed(2);
+  }
+  function maskIp(ip) {
+    var s = String(ip || "").trim();
+    if (!s) return "—";
+    var parts = s.split(".");
+    return parts.length === 4 ? parts[0] + "." + parts[1] + ".*.*" : s;
+  }
+  function dotEl(dot, title) {
+    if (!dot) return "";
+    var cls = "dot";
+    if (dot === "green_pulse") cls += " green dot-pulse";
+    else if (dot === "red_pulse") cls += " red dot-pulse-red";
+    else cls += " " + dot;
+    return '<span class="' + cls + '"' + (title ? ' title="' + esc(title) + '"' : "") + '></span>';
+  }
+  function pillClass(dot) {
+    var map = { green: "st-green", green_pulse: "st-green", yellow: "st-yellow", red: "st-red", red_pulse: "st-red", gray: "st-gray" };
+    return "pill " + (map[dot] || "st-gray");
+  }
+
+  function toast(msg, isError) {
+    var box = $("toasts");
+    var el = document.createElement("div");
+    el.className = "toast" + (isError ? " error" : "");
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(function () { el.remove(); }, 4200);
+    while (box.children.length > 4) box.firstElementChild.remove();
+  }
+
+  function api(path, options) {
+    options = options || {};
+    var headers = Object.assign({ Accept: "application/json" }, options.headers || {});
+    var body = options.body;
+    if (body && typeof body !== "string") {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(body);
+    }
+    if (state.csrf && (options.method || "GET") !== "GET") headers["X-CSRF-Token"] = state.csrf;
+    return fetch(path, {
+      method: options.method || (body ? "POST" : "GET"),
+      headers: headers,
+      body: body,
+      credentials: "same-origin",
+    }).then(function (res) {
+      return res.json().catch(function () { return { error: "HTTP " + res.status }; })
+        .then(function (data) {
+          if (res.status === 401 && path !== "/api/login") { showAuth(); }
+          if (!res.ok) {
+            var err = new Error(data.error || ("请求失败 (" + res.status + ")"));
+            throw err;
+          }
+          return data;
+        });
+    });
+  }
+
+  /* ---------- appearance ---------- */
+  function currentTheme() { return document.documentElement.dataset.theme || "dark"; }
+  function currentAccent() { return document.documentElement.dataset.accent || "deepblue"; }
+
+  function setTheme(v) {
+    document.documentElement.dataset.theme = v;
+    try { localStorage.setItem("ag-theme", v); } catch (_) {}
+    renderMenus();
+  }
+  function setAccent(v) {
+    document.documentElement.dataset.accent = v;
+    try { localStorage.setItem("ag-accent", v); } catch (_) {}
+    renderMenus();
+  }
+
+  var menuOpen = { theme: false, accent: false, authTheme: false };
+
+  function themeMenuHtml(key) {
+    var items = [
+      ["light", "亮色", "☀"],
+      ["dark", "暗色", "☾"],
+    ];
+    var html = '<button class="btn ghost theme-btn" type="button" data-menu="' + key + '" title="主题">'
+      + (currentTheme() === "dark" ? "☾" : "☀") + "</button>";
+    if (menuOpen[key]) {
+      html += '<div class="menu-backdrop" data-close-menu="' + key + '"></div><div class="menu">';
+      items.forEach(function (it) {
+        var sel = currentTheme() === it[0] ? " sel" : "";
+        html += '<button type="button" class="' + sel.trim() + '" data-set-theme="' + it[0] + '">'
+          + '<span class="menu-ico">' + it[2] + "</span><span>" + it[1] + "</span>"
+          + '<span class="menu-check">' + (currentTheme() === it[0] ? "✓" : "") + "</span></button>";
+      });
+      html += "</div>";
+    }
+    return html;
+  }
+
+  function accentMenuHtml(key) {
+    var html = '<button class="btn ghost theme-btn" type="button" data-menu="' + key + '" title="主题风格">'
+      + '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+      + '<path d="M12 22C6.49 22 2 17.51 2 12S6.49 2 12 2s10 4.04 10 9c0 3-2.5 5-5 5h-5c-1.66 0-3 1.34-3 3 0 1.66 1.34 3 3 3z"/>'
+      + '<circle cx="6.5" cy="11.5" r="1.2" fill="currentColor" stroke="none"/>'
+      + '<circle cx="9.5" cy="7.5" r="1.2" fill="currentColor" stroke="none"/>'
+      + '<circle cx="14.5" cy="7.5" r="1.2" fill="currentColor" stroke="none"/>'
+      + '<circle cx="17.5" cy="11.5" r="1.2" fill="currentColor" stroke="none"/>'
+      + "</svg></button>";
+    if (menuOpen[key]) {
+      html += '<div class="menu-backdrop" data-close-menu="' + key + '"></div><div class="menu">';
+      ACCENTS.forEach(function (a) {
+        var sel = currentAccent() === a.id;
+        html += '<button type="button" class="' + (sel ? "sel" : "") + '" data-set-accent="' + a.id + '">'
+          + '<span class="menu-swatch" style="background:' + a.color + '"></span>'
+          + "<span>" + a.zh + "</span>"
+          + '<span class="menu-check">' + (sel ? "✓" : "") + "</span></button>";
+      });
+      html += "</div>";
+    }
+    return html;
+  }
+
+  function renderMenus() {
+    if ($("themeMenu")) $("themeMenu").innerHTML = themeMenuHtml("theme");
+    if ($("accentMenu")) $("accentMenu").innerHTML = accentMenuHtml("accent");
+    if ($("authThemeMenu")) $("authThemeMenu").innerHTML = themeMenuHtml("authTheme");
+  }
+
+  document.addEventListener("click", function (event) {
+    var openBtn = event.target.closest("[data-menu]");
+    if (openBtn) {
+      var key = openBtn.dataset.menu;
+      Object.keys(menuOpen).forEach(function (k) { menuOpen[k] = (k === key) ? !menuOpen[k] : false; });
+      renderMenus();
+      event.stopPropagation();
+      return;
+    }
+    var closeBtn = event.target.closest("[data-close-menu]");
+    if (closeBtn) {
+      menuOpen[closeBtn.dataset.closeMenu] = false;
+      renderMenus();
+      return;
+    }
+    var themeBtn = event.target.closest("[data-set-theme]");
+    if (themeBtn) { setTheme(themeBtn.dataset.setTheme); menuOpen.theme = false; menuOpen.authTheme = false; renderMenus(); return; }
+    var accentBtn = event.target.closest("[data-set-accent]");
+    if (accentBtn) { setAccent(accentBtn.dataset.setAccent); menuOpen.accent = false; renderMenus(); return; }
+    Object.keys(menuOpen).forEach(function (k) { menuOpen[k] = false; });
+    renderMenus();
+  });
+
+  /* ---------- nav ---------- */
+  function renderNav() {
+    var nav = $("mainNav");
+    nav.innerHTML = TABS.map(function (t) {
+      return '<button type="button" class="' + (state.tab === t[0] ? "active" : "") + '" data-tab="' + t[0] + '">' + t[1] + "</button>";
+    }).join("");
+    nav.querySelectorAll("[data-tab]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.tab = btn.dataset.tab;
+        if (state.tab === "config") state.subTab = state.subTab || "settings";
+        render();
+        loadAll();
+      });
+    });
+    var subs = $("subTabs");
+    if (state.tab === "config") {
+      subs.hidden = false;
+      subs.innerHTML = SUB_TABS.map(function (s) {
+        return '<button type="button" class="' + (state.subTab === s[0] ? "active" : "") + '" data-sub="' + s[0] + '">' + s[1] + "</button>";
+      }).join("");
+      subs.querySelectorAll("[data-sub]").forEach(function (btn) {
+        btn.addEventListener("click", function () { state.subTab = btn.dataset.sub; render(); });
+      });
+    } else {
+      subs.hidden = true;
+      subs.innerHTML = "";
+    }
+  }
+
+  /* ---------- data ---------- */
+  function loadAll() {
+    return Promise.all([
+      api("/api/cdt").catch(function () { return null; }),
+      api("/api/dashboard").catch(function () { return null; }),
+      api("/api/management").catch(function () { return null; }),
+    ]).then(function (res) {
+      state.data = res[0] && res[0].cdt ? res[0].cdt : (res[0] || null);
+      state.dashboard = res[1] || null;
+      state.sites = res[2] || null;
+      render();
+    });
+  }
+
+  function accounts() { return (state.data && state.data.accounts) || []; }
+  function groups() { return (state.data && state.data.groups) || []; }
+  function domains() { return (state.data && state.data.domains) || []; }
+  function settings() { return (state.data && state.data.settings) || {}; }
+  function summary() { return (state.data && state.data.summary) || {}; }
+
+  function accountById(id) {
+    var found = null;
+    accounts().forEach(function (a) { if (String(a.id) === String(id)) found = a; });
+    return found;
+  }
+  function groupName(name) { return name || "未分组"; }
+  function groupMode(name) {
+    var found = null;
+    groups().forEach(function (g) { if (g.name === name) found = g; });
+    if (!found || !found.switch_mode) return settings().switch_mode || "both";
+    return found.switch_mode;
+  }
+  function modeLabel(mode) {
+    return { time: "定时轮巡", load_balance: "负载均衡", dynamic: "动态切换", both: "定时 + 负载均衡" }[mode] || "未设置";
+  }
+  function accountModes(a) {
+    var out = [];
+    var gs = a.group_ids || [];
+    if (!gs.length) { out.push("未分组"); return out; }
+    gs.forEach(function (g) { out.push(modeLabel(groupMode(g))); });
+    return out;
+  }
+  function trafficCell(a) {
+    if (a.traffic_gb == null) return '<b class="muted">—</b>';
+    var pct = a.traffic_percent != null ? " (" + Number(a.traffic_percent).toFixed(2) + "%)" : "";
+    return "<b>" + fmtGb(a.traffic_gb) + '</b> <span class="plain">/ ' + fmtGb(a.quota_gb) + " G" + pct + "</span>";
+  }
+  function regionWithZone(a) {
+    return (a.region || "") + (a.zone_id ? " / " + a.zone_id.slice(-1).toUpperCase() : "");
+  }
+
+  /* ---------- dashboard ---------- */
+  function overviewCards() {
+    var s = summary();
+    var cost = s.total_cost || {};
+    var costText = Object.keys(cost).length
+      ? Object.keys(cost).map(function (c) { return fmtCost(cost[c], c) + " " + c; }).join(" / ")
+      : "—";
+    var totalPct = s.total_quota_gb ? (s.total_used_gb / s.total_quota_gb * 100) : null;
+    var sel = function (k) { return state.dashSort === k ? " selected" : ""; };
+    return '<div class="dash-overview">'
+      + '<div class="card dash-blue' + sel("total") + '" data-dash="total" style="display:flex;flex-direction:column">'
+      + "<h3>服务器总数</h3>"
+      + '<div style="font-size:14px;font-weight:700;line-height:1.2">' + (s.accounts || 0) + "</div>"
+      + '<div style="margin-top:auto;padding-top:8px"><span style="color:var(--accent)">API频率：'
+      + (settings().check_interval_minutes || 5) + " 分钟</span></div></div>"
+      + '<div class="card dash-green' + sel("status") + '" data-dash="status" style="display:flex;flex-direction:column">'
+      + "<h3>服务器状态</h3>"
+      + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:6px 8px;margin-top:8px">'
+      + '<div style="white-space:nowrap">' + dotEl("green") + "在线 <b>" + (s.online || 0) + "</b></div>"
+      + '<div style="white-space:nowrap">' + dotEl("yellow") + "排队 <b>" + (s.queued || 0) + "</b></div>"
+      + '<div style="white-space:nowrap">' + dotEl("gray") + "离队 <b>" + (s.evicted || 0) + "</b></div>"
+      + '<div style="white-space:nowrap">' + dotEl("red") + "停机 <b>" + (s.stopped || 0) + "</b></div>"
+      + (s.idle ? '<div style="white-space:nowrap">' + dotEl("gray") + "未参与 <b>" + s.idle + "</b></div>" : "")
+      + (s.starting ? '<div style="white-space:nowrap">' + dotEl("green_pulse") + "启动中 <b>" + s.starting + "</b></div>" : "")
+      + "</div></div>"
+      + '<div class="card dash-yellow' + sel("traffic") + '" data-dash="traffic" style="display:flex;flex-direction:column;justify-content:center">'
+      + "<h3>本月流量</h3>"
+      + '<div class="big"><b>' + fmtGb(s.total_used_gb) + '</b> <span class="plain">/ ' + fmtGb(s.total_quota_gb) + " G"
+      + (totalPct != null ? " (" + totalPct.toFixed(2) + "%)" : "") + "</span></div></div>"
+      + '<div class="card dash-red' + sel("cost") + '" data-dash="cost" style="display:flex;flex-direction:column">'
+      + '<div style="flex:1;display:flex;flex-direction:column;justify-content:center">'
+      + "<h3>当前费用</h3><div class=\"big\">" + esc(costText) + "</div></div></div>"
+      + "</div>";
+  }
+
+  function serverCard(a) {
+    var selected = state.selected === a.id ? " selected" : "";
+    var pills = accountModes(a).map(function (m) {
+      return '<span class="pill blue" style="margin-left:4px">' + esc(m) + "</span>";
+    }).join("");
+    var evicted = "";  // 已跳出已由状态标签表达，不再重复徽章
+    var fallback = a.fallback_active ? '<span class="pill gray" style="margin-left:6px">备用地址</span>' : "";
+    var warn = "";
+    if (a.evicted && a.status === "Running") {
+      warn = '<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:rgba(217,119,6,.12);'
+        + 'border:1px solid rgba(217,119,6,.35);font-size:13px">已超保护阈值，下一轮调度将按策略处理</div>';
+    }
+    return '<div class="card server-card' + selected + '" data-account="' + esc(a.id) + '" style="margin-bottom:0;display:flex;flex-direction:column">'
+      + '<div class="row server-card-head">'
+      + '<div style="min-width:0">' + dotEl(a.status_dot, a.status_label)
+      + '<b style="font-size:16px;white-space:nowrap">' + esc(a.name) + "</b> "
+      + '<span class="' + pillClass(a.status_dot) + '">' + esc(a.status_label || "未知") + "</span>"
+      + pills + evicted + fallback + "</div></div>"
+      + warn
+      + '<div class="server-card-body"><div class="stats">'
+      + '<div class="stat"><span>实例</span><b>' + esc(a.instance_id) + "</b></div>"
+      + '<div class="stat"><span>区域</span><b>' + esc(regionWithZone(a)) + "</b></div>"
+      + '<div class="stat"><span>IP</span><b>' + esc(a.public_ip || "—") + "</b></div>"
+      + '<div class="stat"><span>站点</span><b>' + (a.site === "cn" ? "中国站" : "国际站") + "</b></div>"
+      + '<div class="stat"><span>流量</span>' + trafficCell(a) + "</div>"
+      + '<div class="stat"><span>费用</span><b>' + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</b></div>"
+      + "</div></div></div>";
+  }
+
+  function sortedAccounts() {
+    var list = accounts().slice();
+    var order = { gray: 0, red: 1, red_pulse: 1, yellow: 2, green_pulse: 3, green: 3 };
+    if (state.dashSort) {
+      list.sort(function (x, y) { return (order[x.status_dot] || 9) - (order[y.status_dot] || 9); });
+    }
+    return list;
+  }
+
+  function dashBody() {
+    var list = sortedAccounts();
+    var head = '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">'
+      + '<div class="row" style="gap:8px">'
+      + '<button class="btn btn-sm' + (state.dashSort === "status" ? " lang-on" : "") + '" type="button" data-sort="status">按状态排序</button>'
+      + "</div>"
+      + '<button class="view-toggle' + (state.viewMode === "list" ? " view-toggle-list" : "") + '" type="button" data-view="dash">'
+      + (state.viewMode === "card" ? "卡片" : "列表") + "</button></div>";
+
+    if (!list.length) {
+      return overviewCards() + head
+        + '<div class="card"><div class="muted">尚未添加实例。前往「实例管理」添加账号。</div></div>';
+    }
+    if (state.viewMode === "card") {
+      return overviewCards() + head + '<div class="grid2">' + list.map(serverCard).join("") + "</div>";
+    }
+    var rows = list.map(function (a) {
+      return '<tr data-account="' + esc(a.id) + '" class="' + (state.selected === a.id ? "selected" : "") + '">'
+        + "<td>" + dotEl(a.status_dot, a.status_label) + "<b>" + esc(a.name) + "</b></td>"
+        + "<td>" + esc(regionWithZone(a)) + "</td>"
+        + "<td>" + esc(a.public_ip || "—") + "</td>"
+        + "<td>" + (a.site === "cn" ? "中国站" : "国际站") + "</td>"
+        + '<td style="white-space:nowrap">' + trafficCell(a) + "</td>"
+        + "<td>" + fmtCost(a.billing_cost, a.billing_currency) + " " + esc(a.billing_currency || "") + "</td>"
+        + "<td>" + (a.protection_threshold_pct || settings().protection_threshold_pct || 95) + "%</td></tr>";
+    }).join("");
+    return overviewCards() + head
+      + '<div class="card"><div class="table-wrap"><table class="overview-table"><thead><tr>'
+      + "<th>服务器</th><th>区域</th><th>IP</th><th>站点</th><th>流量</th><th>实时费用</th><th>阈值</th>"
+      + "</tr></thead><tbody>" + rows + "</tbody></table></div></div>";
+  }
+
+  /* ---------- accounts ---------- */
+  function accountsBody() {
+    var list = accounts();
+    var head = '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">'
+      + '<div><b style="font-size:16px">实例列表</b>'
+      + '<div class="muted">同一 AccessKey 下多台实例共用 CDT 流量</div></div>'
+      + '<div class="row" style="gap:8px">'
+      + '<button class="view-toggle' + (state.acctViewMode === "list" ? " view-toggle-list" : "") + '" type="button" data-view="acct">'
+      + (state.acctViewMode === "card" ? "卡片" : "列表") + "</button>"
+      + '<button class="btn" type="button" data-action="add-account">+ 添加实例</button>'
+      + "</div></div>";
+
+    if (!list.length) return head + '<div class="card"><div class="muted">尚未添加实例。</div></div>';
+
+    if (state.acctViewMode === "card") {
+      return head + '<div class="grid2">' + list.map(serverCard).join("") + "</div>";
+    }
+    var rows = list.map(function (a, i) {
+      return '<tr data-account="' + esc(a.id) + '">'
+        + "<td>" + (i + 1) + "</td>"
+        + "<td><b>" + esc(a.name) + "</b></td>"
+        + "<td>" + esc(a.instance_id) + "</td>"
+        + "<td>" + esc(a.region) + "</td>"
+        + "<td>" + esc(a.public_ip || "—") + "</td>"
+        + "<td>" + esc((a.group_ids || []).join("、") || "未分组") + "</td>"
+        + "<td>" + trafficCell(a) + "</td>"
+        + "<td>" + dotEl(a.status_dot, a.status_label) + esc(a.status_label) + "</td>"
+        + '<td><div class="row list-actions" style="gap:6px">'
+        + '<button class="icon-btn blue" type="button" data-act="edit-account" data-id="' + esc(a.id) + '" title="编辑">✎</button>'
+        + '<button class="icon-btn" type="button" data-act="probe" data-id="' + esc(a.id) + '" title="测试连接">◎</button>'
+        + (String(a.instance_id).indexOf("i-") === 0
+          ? '<button class="icon-btn blue" type="button" data-act="eip" data-id="' + esc(a.id) + '" title="更换 EIP">⇄</button>' : "")
+        + '<button class="icon-btn danger" type="button" data-act="del-account" data-id="' + esc(a.id) + '" title="删除">✕</button>'
+        + "</div></td></tr>";
+    }).join("");
+    return head
+      + '<div class="card"><div class="table-wrap"><table class="accounts-table"><thead><tr>'
+      + "<th>#</th><th>名称</th><th>实例 ID</th><th>区域</th><th>IP</th><th>分组</th><th>流量</th><th>状态</th><th>操作</th>"
+      + "</tr></thead><tbody>" + rows + "</tbody></table></div></div>";
+  }
+
+  /* ---------- groups ---------- */
+  function groupsBody() {
+    var gs = groups();
+    var head = '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">'
+      + '<div><b style="font-size:16px">分组列表</b>'
+      + '<div class="muted">1 个分组 = 1 个 IP 池 + 最多 1 个域名</div></div>'
+      + '<button class="btn" type="button" data-action="add-group">+ 新建分组</button></div>';
+    if (!gs.length) {
+      return head + '<div class="card"><div class="muted">尚未创建分组，全部实例按全局模式调度。</div></div>';
+    }
+    var cards = gs.map(function (g) {
+      var members = (summary().members || {})[g.name] || [];
+      var doms = domains().filter(function (d) { return d.group === g.name; });
+      var memberRows = members.length
+        ? members.map(function (id) {
+            var a = accountById(id) || {};
+            return '<div style="white-space:nowrap;margin:2px 0">' + dotEl(a.status_dot, a.status_label)
+              + esc(a.name || id) + ' <span class="muted">' + esc(a.public_ip || "") + "</span></div>";
+          }).join("")
+        : '<div class="muted">组内暂无实例</div>';
+      var domRow = doms.length
+        ? doms.map(function (d) {
+            return '<div class="row" style="justify-content:space-between;gap:8px">'
+              + "<span>" + esc(d.name) + "</span>"
+              + '<span class="muted">' + esc(d.current_ip || "—") + "</span></div>";
+          }).join("")
+        : '<div class="muted">未绑定域名</div>';
+      return '<div class="card server-card" data-group="' + esc(g.name) + '" style="margin-bottom:0;display:flex;flex-direction:column">'
+        + '<div class="row" style="justify-content:space-between;align-items:flex-start">'
+        + "<div><b style=\"font-size:16px\">" + esc(g.name) + "</b>"
+        + '<span class="pill blue" style="margin-left:6px">' + esc(modeLabel(g.switch_mode || settings().switch_mode)) + "</span>"
+        + (g.paused ? '<span class="pill gray" style="margin-left:6px">已暂停</span>' : "")
+        + "</div>"
+        + '<button class="switch' + (g.paused ? "" : " on") + '" type="button" data-toggle-group="' + esc(g.name) + '" title="启用 / 暂停分组"></button>'
+        + "</div>"
+        + '<div class="stats">'
+        + '<div class="stat"><span>实例</span><b>' + members.length + "</b></div>"
+        + '<div class="stat"><span>域名</span><b>' + doms.length + "</b></div>"
+        + '<div class="stat"><span>间隔</span><b>' + (g.dynamic_interval_minutes || g.custom_interval_minutes || (g.interval_hours ? g.interval_hours * 60 : 30)) + " 分</b></div>"
+        + "</div>"
+        + '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--border)">' + memberRows + "</div>"
+        + '<div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)">' + domRow + "</div>"
+        + '<div class="row" style="justify-content:flex-end;margin-top:12px;gap:6px">'
+        + '<button class="btn btn-sm" type="button" data-act="edit-group" data-name="' + esc(g.name) + '">编辑</button>'
+        + '<button class="btn btn-sm" type="button" data-act="del-group" data-name="' + esc(g.name) + '">删除</button>'
+        + "</div></div>";
+    }).join("");
+    return head + '<div class="grid2">' + cards + "</div>";
+  }
+
+  /* ---------- domains ---------- */
+  function domainsBody() {
+    var list = domains();
+    var s = settings();
+    var rows = list.map(function (d, i) {
+      var cur = accountById(d.current_account_id);
+      var editing = state.editingDomain === d.index;
+      var nameCell = editing
+        ? '<input data-dom-name="' + d.index + '" value="' + esc(d.name) + '" style="width:100%">'
+        : "<b>" + esc(d.name) + "</b>";
+      var groupCell = editing
+        ? '<select data-dom-group="' + d.index + '"><option value="">未分组</option>'
+          + groups().map(function (g) {
+              var bound = domains().some(function (x) { return x.index !== d.index && x.group === g.name; });
+              return '<option value="' + esc(g.name) + '"' + (d.group === g.name ? " selected" : "") + (bound ? " disabled" : "") + ">"
+                + esc(g.name) + (bound ? "（已绑定）" : "") + "</option>";
+            }).join("") + "</select>"
+        : groupName(d.group) + (d.group ? '<br><span class="pill">' + esc(modeLabel(groupMode(d.group))) + "</span>" : "");
+      var actions = editing
+        ? '<div class="row list-actions" style="gap:6px">'
+          + '<button class="icon-btn" type="button" data-act="cancel-domain" title="取消">✕</button>'
+          + '<button class="icon-btn danger" type="button" data-act="del-domain" data-index="' + d.index + '" title="删除">🗑</button></div>'
+        : '<div class="row list-actions" style="gap:6px">'
+          + '<button class="icon-btn" type="button" data-act="edit-domain" data-index="' + d.index + '" title="编辑">✎</button></div>';
+      return "<tr>"
+        + '<td title="优先顺序">' + (i + 1) + "</td>"
+        + "<td>" + nameCell + "</td>"
+        + "<td>" + groupCell + "</td>"
+        + "<td>" + esc(d.zone || "自动发现") + "</td>"
+        + "<td>" + dotEl(cur && cur.status_dot, cur && cur.status_label) + "A " + esc(d.current_ip || "—")
+        + '<br><span class="muted">' + (d.fallback_active ? "备用地址生效中" : (cur ? esc(cur.name) : "")) + "</span></td>"
+        + '<td><span class="pill blue">' + esc(d.record_type) + '</span><br><span class="muted">TTL ' + d.ttl + "</span></td>"
+        + "<td>" + actions + "</td></tr>";
+    }).join("");
+
+    return '<div class="card">'
+      + '<div style="margin-bottom:12px"><b style="font-size:16px">域名列表</b></div>'
+      + (list.length
+        ? '<div class="table-wrap"><table class="domains-table"><thead><tr>'
+          + "<th>优先顺序</th><th>域名</th><th>分组</th><th>Zone</th><th>当前记录快照</th><th>记录设置</th><th>操作</th>"
+          + "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<div class="muted">尚未添加域名。</div>')
+      + '<div class="row" style="justify-content:flex-end;margin-top:12px">'
+      + '<button class="btn" type="button" data-action="add-domain">+ 添加域名</button></div>'
+      + "</div>"
+      + '<div class="card"><h2>DDNS 设置</h2>'
+      + '<div class="form2">'
+      + '<div><label class="req">默认 Zone</label>'
+      + '<input data-setting="cloudflare_zone" value="' + esc(s.cloudflare_zone || "") + '" placeholder="Zone 名，如 domainname.com"></div>'
+      + '<div><label class="lbl">账户邮箱</label>'
+      + '<input data-setting="cloudflare_email" value="' + esc(s.cloudflare_email || "") + '" placeholder="Cloudflare 账户邮箱"></div>'
+      + '<div><label class="req">Cloudflare API Token</label>'
+      + '<input type="password" data-setting="cloudflare_token" value="" placeholder="'
+      + (s.cloudflare_configured ? "已配置，留空保持不变" : "未配置，填写 Cloudflare API Token") + '">'
+      + '<p class="muted">' + (s.cloudflare_configured ? "已配置。留空保存时保持不变，填了新值才更新。" : "未配置。填写后才能执行 DDNS 更新。") + "</p></div>"
+      + '<div><label class="req">备用地址</label>'
+      + '<input data-setting="fallback_address" value="' + esc(s.fallback_address || "") + '">'
+      + '<p class="muted">池内无可分配实例时指向这里</p></div>'
+      + "</div></div>";
+  }
+
+  /* ---------- config ---------- */
+  function settingsSubBody() {
+    var s = settings();
+    var cdt = state.data || {};
+    function seg(name, opts, current) {
+      return '<div class="seg">' + opts.map(function (o) {
+        var on = String(current) === String(o[0]) ? " seg-on" : "";
+        return '<button type="button" class="' + on.trim() + '" data-seg="' + name + '" data-val="' + o[0] + '">' + o[1] + "</button>";
+      }).join("") + "</div>";
+    }
+    return '<div class="card"><h2>调度规则</h2>'
+      + '<p class="muted">组内字段留空时跟随这里。</p>'
+      + '<div class="form2">'
+      + '<div><label class="lbl">启用 CDT 调度</label>'
+      + '<label class="check"><input type="checkbox" data-setting="enabled" ' + (cdt.enabled ? "checked" : "") + ">启用后才会开关机、切 DNS</label></div>"
+      + '<div><label class="lbl">全局切换模式</label>'
+      + seg("switch_mode", [["both", "定时+负载"], ["time", "定时轮巡"], ["load_balance", "负载均衡"], ["dynamic", "动态切换"]], s.switch_mode) + "</div>"
+      + '<div><label class="req">默认月度额度（GB）</label>'
+      + '<input type="number" min="1" data-setting="quota_gb" value="' + esc(s.quota_gb) + '"></div>'
+      + '<div><label class="req">保护阈值（%）</label>'
+      + '<input type="number" min="1" max="100" data-setting="protection_threshold_pct" value="' + esc(s.protection_threshold_pct) + '"></div>'
+      + '<div><label class="lbl">差值判定</label>'
+      + seg("switch_diff_mode", [["percent", "按百分比"], ["gb", "按 GB"]], s.switch_diff_mode) + "</div>"
+      + '<div><label class="req">差值阈值（%）</label>'
+      + '<input type="number" min="0" data-setting="switch_diff_pct" value="' + esc(s.switch_diff_pct) + '"></div>'
+      + '<div><label class="req">差值阈值（GB）</label>'
+      + '<input type="number" min="0" data-setting="switch_diff_gb" value="' + esc(s.switch_diff_gb) + '"></div>'
+      + '<div><label class="req">动态模式间隔（分钟）</label>'
+      + '<input type="number" min="30" data-setting="dynamic_interval_minutes" value="' + esc(s.dynamic_interval_minutes) + '"></div>'
+      + '<div><label class="lbl">超阈值动作</label>'
+      + seg("exclusion_action", [["none", "只踢出"], ["stop", "停机"], ["stop_charging", "节省停机"]], s.exclusion_action) + "</div>"
+      + '<div><label class="lbl">闲时动作</label>'
+      + seg("idle_action", [["none", "不处理"], ["stop", "停机"], ["stop_charging", "节省停机"]], s.idle_action) + "</div>"
+      + '<div><label class="req">间隔切换（小时）</label>'
+      + '<input type="number" min="0" max="24" data-setting="interval_hours" value="' + esc(s.interval_hours) + '"></div>'
+      + '<div><label class="req">自定义间隔（分钟）</label>'
+      + '<input type="number" min="0" max="1440" data-setting="custom_interval_minutes" value="' + esc(s.custom_interval_minutes) + '"></div>'
+      + '<div><label class="req">间隔起点</label>'
+      + '<input data-setting="interval_start_time" value="' + esc(s.interval_start_time) + '"></div>'
+      + '<div><label class="lbl">每天固定切换</label>'
+      + '<input data-setting="fixed_switch_time" value="' + esc(s.fixed_switch_time) + '" placeholder="HH:MM，留空不启用"></div>'
+      + '<div><label class="lbl">按时间切换方式</label>'
+      + seg("time_switch_mode", [["", "自动"], ["interval", "间隔"], ["fixed_time", "固定时刻"], ["off", "关闭"]], s.time_switch_mode) + "</div>"
+      + '<div><label class="req">用量回落动作</label>'
+      + seg("threshold_recovery_action", [["start", "自动拉起"], ["keep_stopped", "保持停机"]], s.threshold_recovery_action) + "</div>"
+      + "</div>"
+      + '<div class="row" style="justify-content:flex-end;margin-top:14px;gap:8px">'
+      + '<button class="btn ghost" type="button" data-action="run-dry">演练调度</button>'
+      + '<button class="btn ghost" type="button" data-action="run-now">立即调度</button>'
+      + '<button class="btn" type="button" data-action="save-settings">保存调度规则</button>'
+      + "</div></div>";
+  }
+
+  function accountSubBody() {
+    var web = (state.sites && state.sites.web) || {};
+    return '<div class="card"><h2>网页登录</h2>'
+      + '<div class="form2">'
+      + '<div><label class="req">用户名</label>'
+      + '<input data-web="username" value="' + esc(web.username || "admin") + '"></div>'
+      + '<div><label class="req">新密码</label>'
+      + '<input type="password" data-web="password" placeholder="已保存，留空不修改"></div>'
+      + '<div><label class="req">确认新密码</label>'
+      + '<input type="password" data-web="password_confirm" placeholder="再次输入"></div>'
+      + '<div><label class="lbl">监听方式</label>'
+      + '<select data-web="host"><option value="127.0.0.1"' + (web.host === "127.0.0.1" ? " selected" : "") + ">仅本机</option>"
+      + '<option value="0.0.0.0"' + (web.host === "0.0.0.0" ? " selected" : "") + ">所有网卡</option></select></div>"
+      + '<div><label class="req">端口</label>'
+      + '<input type="number" min="1024" max="65535" data-web="port" value="' + esc(web.port) + '"></div>'
+      + "</div>"
+      + '<div class="row" style="justify-content:flex-end;margin-top:14px">'
+      + '<button class="btn" type="button" data-action="save-web">保存并应用</button></div>'
+      + '<p class="muted" style="margin-top:10px">修改监听地址或端口后需要重启后台服务。</p>'
+      + "</div>"
+      + '<div class="card"><h2>界面风格</h2>'
+      + '<p class="muted">只改强调色与明暗，不改布局。</p>'
+      + '<div class="theme-grid" style="margin-top:10px">'
+      + ACCENTS.map(function (a) {
+          var sel = currentAccent() === a.id;
+          return '<button type="button" class="theme-card' + (sel ? " sel" : "") + '" data-set-accent="' + a.id + '">'
+            + '<span class="theme-swatch" style="background:linear-gradient(135deg,#fff3,' + a.color + ')">'
+            + (sel ? '<span class="theme-check">✓</span>' : "") + "</span>"
+            + '<span class="theme-name">' + a.zh + "</span>"
+            + '<span class="theme-en">' + a.en + "</span></button>";
+        }).join("")
+      + "</div></div>";
+  }
+
+  function otherSubBody() {
+    var s = settings();
+    var m = (state.sites && state.sites.settings) || {};
+    return '<div class="card"><h2>站点信息</h2>'
+      + '<div class="form2">'
+      + '<div><label class="lbl">站点名称</label>'
+      + '<input data-setting="site_name" value="' + esc(s.site_name || "") + '" placeholder="留空显示 Aliyun Guard"></div>'
+      + '<div><label class="lbl">站点介绍</label>'
+      + '<input data-setting="site_intro" value="' + esc(s.site_intro || "") + '" placeholder="显示在标题下方"></div>'
+      + '<div><label class="lbl">每日报告时间</label>'
+      + '<input data-setting="daily_report_time" value="' + esc(s.daily_report_time || "00:00") + '"></div>'
+      + '<div><label class="lbl">调度检查间隔（分钟）</label>'
+      + '<input type="number" min="1" max="1440" data-setting="check_interval_minutes" value="' + esc(s.check_interval_minutes) + '"></div>'
+      + "</div>"
+      + '<div class="row" style="justify-content:flex-end;margin-top:14px">'
+      + '<button class="btn" type="button" data-action="save-settings">保存站点信息</button></div>'
+      + "</div>"
+      + '<div class="card"><h2>实例保活（按实例 CDT 阈值）</h2>'
+      + '<p class="muted">这一层独立于流量调度，用于单实例的流量止损。</p>'
+      + '<div class="form2">'
+      + '<div><label class="req">检测间隔（秒）</label>'
+      + '<input type="number" min="60" max="86400" data-mgmt="interval_seconds" value="' + esc(m.interval_seconds) + '"></div>'
+      + '<div><label class="req">账单缓存（秒）</label>'
+      + '<input type="number" min="300" max="86400" data-mgmt="billing_cache_seconds" value="' + esc(m.billing_cache_seconds) + '"></div>'
+      + '<div><label class="req">开机确认等待（秒）</label>'
+      + '<input type="number" min="0" max="600" data-mgmt="start_wait_seconds" value="' + esc(m.start_wait_seconds) + '"></div>'
+      + '<div><label class="req">关机确认等待（秒）</label>'
+      + '<input type="number" min="0" max="600" data-mgmt="stop_wait_seconds" value="' + esc(m.stop_wait_seconds) + '"></div>'
+      + "</div>"
+      + '<div class="row" style="justify-content:flex-end;margin-top:14px">'
+      + '<button class="btn" type="button" data-action="save-mgmt">保存保活设置</button></div>'
+      + "</div>";
+  }
+
+  function notifySubBody() {
+    var s = settings();
+    var tg = (state.sites && state.sites.telegram) || {};
+    return '<div class="card"><h2>Telegram 通知</h2>'
+      + '<div class="form2">'
+      + '<div><label class="req">Bot Token</label>'
+      + '<input type="password" data-tg="bot_token" placeholder="' + (tg.bot_token_configured ? "已保存，留空不修改" : "尚未配置") + '"></div>'
+      + '<div><label class="req">Chat ID</label>'
+      + '<input data-tg="chat_id" value="' + esc(tg.chat_id || "") + '"></div>'
+      + "</div>"
+      + '<div style="margin-top:12px">'
+      + '<label class="check"><input type="checkbox" data-setting="notify_threshold_alarm" ' + (s.notify_threshold_alarm ? "checked" : "") + ">80% 阈值告警</label>"
+      + '<label class="check"><input type="checkbox" data-setting="notify_group_change" ' + (s.notify_group_change ? "checked" : "") + ">分组切换通知</label>"
+      + '<label class="check"><input type="checkbox" data-setting="notify_eip_replace" ' + (s.notify_eip_replace ? "checked" : "") + ">更换 EIP 通知</label>"
+      + '<label class="check"><input type="checkbox" data-setting="daily_report_enabled" ' + (s.daily_report_enabled ? "checked" : "") + ">启用每日报告</label>"
+      + "</div>"
+      + '<div class="row" style="justify-content:flex-end;margin-top:14px;gap:8px">'
+      + '<button class="btn ghost" type="button" data-action="test-tg">发送测试消息</button>'
+      + '<button class="btn ghost" type="button" data-action="send-report">发送日报</button>'
+      + '<button class="btn" type="button" data-action="save-tg">保存通知设置</button>'
+      + "</div></div>"
+      + '<div class="card"><h2>每日报告预览</h2>'
+      + '<div id="reportPreview" class="report-card muted">点击右上「发送日报」前可先加载预览。</div>'
+      + '<div class="row" style="justify-content:flex-end;margin-top:12px">'
+      + '<button class="btn ghost" type="button" data-action="preview-report">加载预览</button></div>'
+      + "</div>";
+  }
+
+  function logsSubBody() {
+    var data = state.data || {};
+    var st = data.state || {};
+    var files = (state.sites && state.sites.rollback_snapshots) || [];
+    return '<div class="card"><h2>调度统计</h2>'
+      + '<div class="stats">'
+      + '<div class="stat"><span>账号</span><b>' + (summary().accounts || 0) + "</b></div>"
+      + '<div class="stat"><span>分组</span><b>' + (summary().groups || 0) + "</b></div>"
+      + '<div class="stat"><span>域名</span><b>' + (summary().domains || 0) + "</b></div>"
+      + '<div class="stat"><span>已踢出</span><b>' + (summary().evicted || 0) + "</b></div>"
+      + '<div class="stat"><span>上次调度</span><b>' + esc(st.last_planned_at || "尚未执行") + "</b></div>"
+      + "</div>"
+      + (st.last_summary ? '<p class="muted" style="margin-top:12px">' + esc(st.last_summary) + "</p>" : "")
+      + "</div>"
+      + '<div class="card"><h2>最近日志</h2>'
+      + '<pre id="logView">正在读取…</pre>'
+      + '<div class="row" style="justify-content:flex-end;margin-top:10px">'
+      + '<button class="btn ghost" type="button" data-action="load-logs">刷新日志</button></div>'
+      + "</div>"
+      + (st.refresh_errors && st.refresh_errors.length
+        ? '<div class="card"><h2>刷新错误</h2><pre>' + esc(st.refresh_errors.join("\n")) + "</pre></div>"
+        : "");
+  }
+
+  function configBody() {
+    var map = {
+      settings: settingsSubBody,
+      account: accountSubBody,
+      other: otherSubBody,
+      notify: notifySubBody,
+      logs: logsSubBody,
+    };
+    return (map[state.subTab] || settingsSubBody)();
+  }
+
+  /* ---------- render ---------- */
+  function render() {
+    renderNav();
+    var body = $("tabBody");
+    var header = $("siteName");
+    var intro = $("siteIntro");
+    var s = settings();
+    if (header) header.textContent = s.site_name || "Aliyun Guard";
+    if (intro) intro.textContent = s.site_intro || "掌握账户流量、VPS 状态和域名分配。";
+    if ($("footerText")) {
+      $("footerText").textContent = "Aliyun Guard · CDT 调度面板"
+        + (state.data && state.data.enabled ? "" : " · 调度未启用");
+    }
+    var notice = $("noticeBox");
+    var msgs = [];
+    if (state.data && !state.data.enabled) msgs.push("CDT 调度未启用：当前只监控，不开关机、不切 DNS。");
+    var errs = (state.data && state.data.state && state.data.state.refresh_errors) || [];
+    errs.slice(0, 3).forEach(function (e) { msgs.push(e); });
+    if (msgs.length) { notice.hidden = false; notice.textContent = msgs.join("；"); }
+    else { notice.hidden = true; notice.textContent = ""; }
+
+    if (!state.data) { body.innerHTML = '<div class="card"><div class="muted">正在加载…</div></div>'; return; }
+    if (state.tab === "dash") body.innerHTML = dashBody();
+    else if (state.tab === "accounts") body.innerHTML = accountsBody();
+    else if (state.tab === "groups") body.innerHTML = groupsBody();
+    else if (state.tab === "domains") body.innerHTML = domainsBody();
+    else body.innerHTML = configBody();
+    bindBody();
+  }
+
+  function bindBody() {
+    document.querySelectorAll("[data-dash]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        state.dashSort = state.dashSort === el.dataset.dash ? null : el.dataset.dash;
+        render();
+      });
+    });
+    document.querySelectorAll("[data-view]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        if (el.dataset.view === "dash") state.viewMode = state.viewMode === "card" ? "list" : "card";
+        else state.acctViewMode = state.acctViewMode === "card" ? "list" : "card";
+        render();
+      });
+    });
+    document.querySelectorAll("[data-sort]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        state.dashSort = state.dashSort === el.dataset.sort ? null : el.dataset.sort;
+        render();
+      });
+    });
+    document.querySelectorAll("[data-account]").forEach(function (el) {
+      el.addEventListener("click", function (ev) {
+        if (ev.target.closest("[data-act]")) return;
+        state.selected = state.selected === el.dataset.account ? null : el.dataset.account;
+        render();
+      });
+    });
+    document.querySelectorAll("[data-act]").forEach(function (el) {
+      el.addEventListener("click", function (ev) { ev.stopPropagation(); handleAction(el.dataset.act, el.dataset); });
+    });
+    document.querySelectorAll("[data-action]").forEach(function (el) {
+      el.addEventListener("click", function () { handleAction(el.dataset.action, el.dataset); });
+    });
+    document.querySelectorAll("[data-seg]").forEach(function (el) {
+      el.addEventListener("click", function () { saveSetting(el.dataset.seg, el.dataset.val); });
+    });
+    document.querySelectorAll("[data-toggle-group]").forEach(function (el) {
+      el.addEventListener("click", function () {
+        var g = null;
+        groups().forEach(function (x) { if (x.name === el.dataset.toggleGroup) g = x; });
+        if (!g) return;
+        api("/api/cdt/groups/" + g.index + "/pause", { method: "POST", body: { paused: !g.paused } })
+          .then(function () { toast("已更新分组状态"); loadAll(); })
+          .catch(function (e) { toast(e.message, true); });
+      });
+    });
+    document.querySelectorAll("[data-dom-name],[data-dom-group]").forEach(function (el) {
+      el.addEventListener("change", function () { saveDomainInline(Number(el.dataset.domName || el.dataset.domGroup)); });
+    });
+  }
+
+  function saveSetting(field, value) {
+    var body = {};
+    body[field] = value;
+    api("/api/cdt/settings", { method: "POST", body: body })
+      .then(function () { toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function saveDomainInline(index) {
+    var nameEl = document.querySelector('[data-dom-name="' + index + '"]');
+    var groupEl = document.querySelector('[data-dom-group="' + index + '"]');
+    var d = null;
+    domains().forEach(function (x) { if (x.index === index) d = x; });
+    if (!d) return;
+    var name = nameEl ? nameEl.value.trim() : d.name;
+    var group = groupEl ? groupEl.value : d.group;
+    if (!name) { toast("请填写域名", true); return; }
+    if (name === d.name && group === d.group) return;
+    api("/api/cdt/domains/" + index + "/save", {
+      method: "POST",
+      body: { name: name, group: group, zone: d.zone, record_type: d.record_type, ttl: d.ttl, priority: d.priority },
+    }).then(function () { toast("已保存"); state.editingDomain = null; loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  /* ---------- modal ---------- */
+  function openModal(html) {
+    $("modalBox").innerHTML = html;
+    $("modalOverlay").hidden = false;
+  }
+  function closeModal() { $("modalOverlay").hidden = true; $("modalBox").innerHTML = ""; }
+  $("modalOverlay").addEventListener("click", function (ev) {
+    if (ev.target === $("modalOverlay")) closeModal();
+  });
+
+  // Forms are built as arrays and joined: long string concatenations kept
+  // slipping a quote and silently truncating the markup.
+  function accountForm(a) {
+    a = a || {};
+    var parts = [
+      "<h3>" + (a.id ? "编辑实例" : "添加实例") + "</h3>",
+      '<div class="form2">',
+      '<div><label class="req">名称 *</label><input data-f="name" value="' + esc(a.name || "") + '"></div>',
+      '<div><label class="req">区域 *</label><input data-f="region" value="' + esc(a.region || "cn-hongkong") + '"></div>',
+      '<div><label class="req">实例 ID *</label><input data-f="instance_id" value="' + esc(a.instance_id || "") + '"></div>',
+      '<div><label class="lbl">账单站点</label><select data-f="site">',
+      '<option value="global"' + (a.site !== "cn" ? " selected" : "") + '>国际站</option>',
+      '<option value="cn"' + (a.site === "cn" ? " selected" : "") + '>中国站</option></select></div>',
+      '<div><label class="req">AccessKey ID *</label><input data-f="access_key_id" value="" placeholder="'
+        + (a.access_key_configured ? "已保存，留空不修改" : "LTAI…") + '"></div>',
+      '<div><label class="req">AccessKey Secret</label><input type="password" data-f="access_key_secret" value="" placeholder="留空保留原值"></div>',
+      '<div><label class="req">月度额度（GB）</label><input type="number" min="1" data-f="quota_gb" value="' + esc(a.quota_gb || 200) + '"></div>',
+      '<div><label class="lbl">保护阈值（%）</label><input type="number" min="1" max="100" data-f="protection_threshold_pct" value="'
+        + esc(a.protection_threshold_pct || "") + '" placeholder="留空跟随全局"></div>',
+      '<div><label class="lbl">每日开机</label><input data-f="daily_on_time" value="' + esc(a.daily_on_time || "08:00") + '"></div>',
+      '<div><label class="lbl">每日关机</label><input data-f="daily_off_time" value="' + esc(a.daily_off_time || "20:00") + '"></div>',
+      "</div>",
+    ];
+    var picker = groups().map(function (g) {
+      var on = (a.group_ids || []).indexOf(g.name) >= 0;
+      return '<button type="button" class="' + (on ? "seg-on" : "") + '" data-pick-group="' + esc(g.name) + '">'
+        + esc(g.name) + "</button>";
+    }).join("");
+    parts.push(
+      '<div style="margin-top:10px"><label class="lbl">加入分组</label><div class="seg">'
+        + (picker || '<span class="muted">尚未创建分组</span>') + "</div></div>"
+    );
+    parts.push('<div style="margin-top:12px">');
+    parts.push('<label class="check"><input type="checkbox" data-f="ddns_enabled" '
+      + (a.ddns_enabled !== false ? " checked" : "") + ">参与 DDNS 分配池</label>");
+    parts.push('<label class="check"><input type="checkbox" data-f="daily_schedule_enabled" '
+      + (a.daily_schedule_enabled ? " checked" : "") + ">启用每日开关机窗口</label>");
+    parts.push('<label class="check"><input type="checkbox" data-f="billing_enabled" '
+      + (a.billing_enabled !== false ? " checked" : "") + ">查询 BSS 账单</label>");
+    parts.push("</div>");
+    parts.push('<div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">');
+    parts.push('<button class="btn ghost" type="button" data-close-modal>取消</button>');
+    parts.push('<button class="btn" type="button" data-save-account="' + esc(a.id || "") + '">保存</button></div>');
+    return parts.join("");
+  }
+
+  function groupForm(g) {
+    g = g || {};
+    var parts = [
+      "<h3>" + (g.name ? "编辑分组" : "新建分组") + "</h3>",
+      '<div class="form2">',
+      '<div><label class="req">分组名称 *</label><input data-gf="name" value="' + esc(g.name || "") + '"></div>',
+      '<div><label class="lbl">切换模式</label><select data-gf="switch_mode">',
+      '<option value=""' + (!g.switch_mode ? " selected" : "") + ">跟随全局</option>",
+      '<option value="time"' + (g.switch_mode === "time" ? " selected" : "") + ">定时轮巡</option>",
+      '<option value="load_balance"' + (g.switch_mode === "load_balance" ? " selected" : "") + ">负载均衡</option>",
+      '<option value="dynamic"' + (g.switch_mode === "dynamic" ? " selected" : "") + ">动态切换</option></select></div>",
+      '<div><label class="lbl">间隔（小时）</label><input type="number" min="0" max="24" data-gf="interval_hours" value="' + esc(g.interval_hours || "") + '"></div>',
+      '<div><label class="lbl">动态间隔（分钟）</label><input type="number" min="30" max="1440" data-gf="dynamic_interval_minutes" value="' + esc(g.dynamic_interval_minutes || "") + '"></div>',
+      '<div><label class="lbl">每天固定切换</label><input data-gf="fixed_switch_time" value="' + esc(g.fixed_switch_time || "") + '" placeholder="HH:MM"></div>',
+      '<div><label class="lbl">差值（%）</label><input type="number" min="0" data-gf="switch_diff_pct" value="' + esc(g.switch_diff_pct || "") + '"></div>',
+      "</div>",
+      '<div style="margin-top:12px"><label class="check"><input type="checkbox" data-gf="paused" '
+        + (g.paused ? " checked" : "") + ">暂停该分组（域名指向 0.0.0.0）</label></div>",
+      '<div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">',
+      '<button class="btn ghost" type="button" data-close-modal>取消</button>',
+      '<button class="btn" type="button" data-save-group="' + esc(g.index == null ? "" : g.index) + '">保存</button></div>',
+    ];
+    return parts.join("");
+  }
+
+  function domainForm(d) {
+    d = d || {};
+    var groupOptions = groups().map(function (g) {
+      return '<option value="' + esc(g.name) + '">' + esc(g.name) + "</option>";
+    }).join("");
+    return [
+      "<h3>添加域名</h3>",
+      '<div style="margin-top:4px"><label class="req">域名 *</label>',
+      '<input data-df="name" placeholder="域名，如 www.example.xyz" value="' + esc(d.name || "") + '"></div>',
+      '<div class="form2">',
+      '<div><label class="lbl">Zone</label><input data-df="zone" placeholder="留空自动推导" value="' + esc(d.zone || "") + '"></div>',
+      '<div><label class="lbl">分组</label><select data-df="group"><option value="">未分组</option>',
+      groupOptions + "</select></div>",
+      '<div><label class="lbl">记录类型</label><select data-df="record_type">',
+      ["A", "AAAA", "CNAME"].map(function (t) { return '<option value="' + t + '">' + t + "</option>"; }).join(""),
+      "</select></div>",
+      '<div><label class="lbl">TTL</label><input type="number" min="1" data-df="ttl" value="1"></div>',
+      "</div>",
+      '<div class="row" style="justify-content:flex-end;margin-top:16px;gap:8px">',
+      '<button class="btn ghost" type="button" data-close-modal>取消</button>',
+      '<button class="btn" type="button" data-save-domain>添加</button></div>',
+    ].join("");
+  }
+
+  document.addEventListener("click", function (ev) {
+    if (ev.target.closest("[data-close-modal]")) { closeModal(); return; }
+    var pick = ev.target.closest("[data-pick-group]");
+    if (pick) { pick.classList.toggle("seg-on"); return; }
+    var saveAcct = ev.target.closest("[data-save-account]");
+    if (saveAcct) { submitAccount(saveAcct.dataset.saveAccount); return; }
+    var saveGroup = ev.target.closest("[data-save-group]");
+    if (saveGroup) { submitGroup(saveGroup.dataset.saveGroup); return; }
+    var saveDom = ev.target.closest("[data-save-domain]");
+    if (saveDom) { submitDomain(); return; }
+  });
+
+  function fieldVal(name) {
+    var el = document.querySelector('[data-f="' + name + '"]');
+    return el ? el.value : "";
+  }
+  function fieldChecked(name) {
+    var el = document.querySelector('[data-f="' + name + '"]');
+    return el ? el.checked : false;
+  }
+
+  function submitAccount(id) {
+    var picked = [];
+    document.querySelectorAll("[data-pick-group].seg-on").forEach(function (b) { picked.push(b.dataset.pickGroup); });
+    var body = {
+      name: fieldVal("name").trim(),
+      region: fieldVal("region").trim(),
+      instance_id: fieldVal("instance_id").trim(),
+      site: fieldVal("site"),
+      quota_gb: Number(fieldVal("quota_gb") || 200),
+      priority: 0,
+      protection_threshold_pct: fieldVal("protection_threshold_pct") === "" ? "" : Number(fieldVal("protection_threshold_pct")),
+      daily_on_time: fieldVal("daily_on_time") || "08:00",
+      daily_off_time: fieldVal("daily_off_time") || "20:00",
+      ddns_enabled: fieldChecked("ddns_enabled"),
+      daily_schedule_enabled: fieldChecked("daily_schedule_enabled"),
+      billing_enabled: fieldChecked("billing_enabled"),
+      group_ids: picked,
+    };
+    var ak = fieldVal("access_key_id").trim();
+    var sk = fieldVal("access_key_secret").trim();
+    if (ak) body.access_key_id = ak;
+    if (sk) body.access_key_secret = sk;
+    if (!body.name || !body.instance_id) { toast("名称和实例 ID 必填", true); return; }
+    var url = id ? "/api/cdt/accounts/" + id + "/save" : "/api/cdt/accounts";
+    api(url, { method: "POST", body: body })
+      .then(function () { closeModal(); toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function submitGroup(index) {
+    function v(name) {
+      var el = document.querySelector('[data-gf="' + name + '"]');
+      return el ? el.value : "";
+    }
+    function c(name) {
+      var el = document.querySelector('[data-gf="' + name + '"]');
+      return el ? el.checked : false;
+    }
+    var body = {
+      name: v("name").trim(),
+      switch_mode: v("switch_mode"),
+      interval_hours: v("interval_hours") === "" ? null : Number(v("interval_hours")),
+      dynamic_interval_minutes: v("dynamic_interval_minutes") === "" ? null : Number(v("dynamic_interval_minutes")),
+      fixed_switch_time: v("fixed_switch_time"),
+      switch_diff_pct: v("switch_diff_pct") === "" ? null : Number(v("switch_diff_pct")),
+      paused: c("paused"),
+    };
+    if (!body.name) { toast("分组名称必填", true); return; }
+    var url = index !== "" ? "/api/cdt/groups/" + index + "/save" : "/api/cdt/groups";
+    api(url, { method: "POST", body: body })
+      .then(function () { closeModal(); toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function submitDomain() {
+    function v(name) {
+      var el = document.querySelector('[data-df="' + name + '"]');
+      return el ? el.value : "";
+    }
+    var body = {
+      name: v("name").trim(),
+      zone: v("zone").trim(),
+      group: v("group"),
+      record_type: v("record_type") || "A",
+      ttl: Number(v("ttl") || 1),
+      priority: 0,
+      enabled: true,
+    };
+    if (!body.name) { toast("域名必填", true); return; }
+    api("/api/cdt/domains", { method: "POST", body: body })
+      .then(function () { closeModal(); toast("已添加"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  /* ---------- actions ---------- */
+  function handleAction(action, data) {
+    var id = data.id;
+    var index = Number(data.index);
+    if (action === "add-account") { state.editingAccount = null; openModal(accountForm(null)); return; }
+    if (action === "edit-account") { openModal(accountForm(accountById(id))); return; }
+    if (action === "del-account") {
+      if (!confirm("确认删除该实例？")) return;
+      var a = accountById(id);
+      var idx = accounts().indexOf(a);
+      api("/api/cdt/accounts/" + idx + "/delete", { method: "POST", body: {} })
+        .then(function () { toast("已删除"); loadAll(); })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "probe") {
+      var ai = accounts().indexOf(accountById(id));
+      api("/api/cdt/accounts/" + ai + "/probe", { method: "POST", body: {} })
+        .then(function (r) {
+          var res = r.result || {};
+          toast("连接正常：" + ((res.instance && res.instance.status) || "未知") + " · 流量 " + fmtGb(res.traffic_gb) + " GB");
+        })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "eip") {
+      if (!confirm("更换该实例的 EIP？期间公网会短暂中断。")) return;
+      var ei = accounts().indexOf(accountById(id));
+      toast("正在更换 EIP…");
+      api("/api/cdt/accounts/" + ei + "/eip", { method: "POST", body: { account_id: id } })
+        .then(function (r) {
+          var res = r.result || {};
+          toast("EIP 已更换：" + res.old_ip + " → " + res.new_ip + (res.warning ? "（有告警）" : ""));
+          loadAll();
+        })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "add-group") { openModal(groupForm(null)); return; }
+    if (action === "edit-group") {
+      var g = null;
+      groups().forEach(function (x) { if (x.name === data.name) g = x; });
+      openModal(groupForm(g));
+      return;
+    }
+    if (action === "del-group") {
+      if (!confirm("确认删除分组 " + data.name + "？")) return;
+      var gi = groups().indexOf(groups().filter(function (x) { return x.name === data.name; })[0]);
+      api("/api/cdt/groups/" + gi + "/delete", { method: "POST", body: {} })
+        .then(function () { toast("已删除"); loadAll(); })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "add-domain") { openModal(domainForm(null)); return; }
+    if (action === "edit-domain") { state.editingDomain = index; render(); return; }
+    if (action === "cancel-domain") { state.editingDomain = null; render(); return; }
+    if (action === "del-domain") {
+      if (!confirm("确认删除该域名？不会删除 Cloudflare 记录。")) return;
+      api("/api/cdt/domains/" + index + "/delete", { method: "POST", body: {} })
+        .then(function () { state.editingDomain = null; toast("已删除"); loadAll(); })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "run-now" || action === "run-dry") {
+      var dry = action === "run-dry";
+      api("/api/cdt/run", { method: "POST", body: { dry_run: dry } })
+        .then(function (r) {
+          var res = r.result || {};
+          var ex = res.execution || {};
+          toast((dry ? "演练完成：" : "调度完成：") + (res.summary || "")
+            + "（动作 " + (ex.executed || []).length + "，失败 " + (ex.failed || []).length + "）");
+          loadAll();
+        })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "save-settings") { saveAllSettings(); return; }
+    if (action === "save-web") { saveWeb(); return; }
+    if (action === "save-mgmt") { saveMgmt(); return; }
+    if (action === "save-tg") { saveTelegram(); return; }
+    if (action === "test-tg") {
+      api("/api/telegram/test", { method: "POST", body: {} })
+        .then(function () { toast("测试消息已发送"); })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "send-report") {
+      api("/api/cdt/report/send", { method: "POST", body: {} })
+        .then(function (r) { toast("日报已发送（" + ((r.result || {}).chunks || 1) + " 条）"); })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "preview-report") {
+      api("/api/cdt/report/preview")
+        .then(function (r) {
+          var chunks = r.chunks || [];
+          var box = $("reportPreview");
+          if (box && chunks.length) {
+            box.classList.remove("muted");
+            box.innerHTML = chunks.map(function (c) {
+              return '<div style="margin-bottom:10px"><div class="report-title">预览</div>'
+                + '<div class="report-body">' + esc(c.text) + "</div></div>";
+            }).join("");
+          }
+        })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+    if (action === "load-logs") {
+      api("/api/logs?limit=200")
+        .then(function (r) {
+          var box = $("logView");
+          if (box) box.textContent = (r.lines || []).join("\n") || "没有日志";
+        })
+        .catch(function (e) { toast(e.message, true); });
+      return;
+    }
+  }
+
+  function collectSettings() {
+    var body = {};
+    document.querySelectorAll("[data-setting]").forEach(function (el) {
+      var key = el.dataset.setting;
+      var type = el.type;
+      if (type === "checkbox") body[key] = el.checked;
+      else if (el.value !== "") body[key] = el.value;
+    });
+    return body;
+  }
+
+  function saveAllSettings() {
+    var body = collectSettings();
+    api("/api/cdt/settings", { method: "POST", body: body })
+      .then(function () { toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function saveWeb() {
+    var body = { enabled: true, confirm_public: true };
+    document.querySelectorAll("[data-web]").forEach(function (el) {
+      body[el.dataset.web] = el.value;
+    });
+    body.port = Number(body.port);
+    api("/api/web-settings", { method: "POST", body: body })
+      .then(function () { toast("已保存，如改动监听需重启服务"); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function saveMgmt() {
+    var body = {};
+    document.querySelectorAll("[data-mgmt]").forEach(function (el) {
+      body[el.dataset.mgmt] = Number(el.value);
+    });
+    api("/api/settings", { method: "POST", body: body })
+      .then(function () { toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  function saveTelegram() {
+    var body = { chat_id: "", timeout_seconds: 12, retries: 3, control_enabled: true };
+    document.querySelectorAll("[data-tg]").forEach(function (el) {
+      if (el.value !== "") body[el.dataset.tg] = el.value;
+    });
+    var settingsBody = collectSettings();
+    api("/api/telegram/identity", { method: "POST", body: body })
+      .then(function () {
+        if (Object.keys(settingsBody).length) {
+          return api("/api/cdt/settings", { method: "POST", body: settingsBody });
+        }
+      })
+      .then(function () { toast("已保存"); loadAll(); })
+      .catch(function (e) { toast(e.message, true); });
+  }
+
+  /* ---------- auth ---------- */
+  function showAuth() {
+    clearInterval(state.timer);
+    state.timer = null;
+    state.csrf = null;
+    $("appView").hidden = true;
+    $("authView").hidden = false;
+    renderMenus();
+    setTimeout(function () { var u = $("authUser"); if (u) u.focus(); }, 30);
+  }
+
+  function showApp() {
+    $("authView").hidden = true;
+    $("appView").hidden = false;
+    renderMenus();
+    loadAll();
+    clearInterval(state.timer);
+    state.timer = setInterval(function () { if (!document.hidden) loadAll(); }, 15000);
+  }
+
+  $("authForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    $("authError").textContent = "";
+    var btn = $("authSubmit");
+    btn.disabled = true;
+    api("/api/login", { method: "POST", body: { username: $("authUser").value, password: $("authPass").value } })
+      .then(function (data) {
+        state.csrf = data.csrf;
+        $("authPass").value = "";
+        showApp();
+      })
+      .catch(function (e) { $("authError").textContent = e.message; })
+      .then(function () { btn.disabled = false; });
+  });
+
+  $("logoutBtn").addEventListener("click", function () {
+    api("/api/logout", { method: "POST", body: {} }).catch(function () {}).then(showAuth);
+  });
+
+  /* ---------- boot ---------- */
+  $("brandMark").innerHTML = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>';
+  $("authMark").innerHTML = $("brandMark").innerHTML;
+  renderMenus();
+
+  api("/api/session").then(function (data) {
+    if (data.authenticated) { state.csrf = data.csrf; showApp(); }
+    else showAuth();
+  }).catch(function () { showAuth(); });
+})();
+__AG_WEB_CDT_JS_EOF__
     cat > "$APP_DIR/aliyun_guard.py" <<'__AG_APP_PY_EOF__'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -19123,8 +21130,8 @@ UPDATE_REPOSITORY = "Felix666-ship-It/aliyun-guard"
 UPDATE_CUSTOM_BASE_URL = os.environ.get("ALIYUN_GUARD_UPDATE_BASE", "").rstrip("/")
 UPDATE_RELEASES_URL = "https://github.com/{}/releases".format(UPDATE_REPOSITORY)
 UPDATE_BASE_URL = UPDATE_CUSTOM_BASE_URL or UPDATE_RELEASES_URL + "/latest/download"
-APP_VERSION = "1.7.2"
-LOCAL_RELEASE_ID = "8b934cb04ed81d7a807d16fff7af2f6686160fb655063c89025f2cf01838a4fb"
+APP_VERSION = "1.8.0"
+LOCAL_RELEASE_ID = "2c7590a034db8e5226650b97fb876a6ab43f028c86cc0fcb5df6dc400214f35c"
 UPDATE_MANIFEST_NAME = "version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 5
 ANSI_YELLOW = "\033[33m"
@@ -21512,7 +23519,7 @@ printf '%s\n' "阿里云保活程序已卸载。"
 __AG_UNINSTALL_SH_EOF__
     chmod 700 "$APP_DIR/control.sh" "$APP_DIR/uninstall.sh"
     chmod 700 "$APP_DIR/aliyun_guard.py" "$APP_DIR/manager.py" "$APP_DIR/backup_manager.py" "$APP_DIR/s3_backup.py" "$APP_DIR/watchdog.py" "$APP_DIR/telegram_proxy.py" "$APP_DIR/telegram_control.py" "$APP_DIR/web_actions.py" "$APP_DIR/web_panel.py" "$APP_DIR/cdt_engine.py" "$APP_DIR/cdt_panel.py" "$APP_DIR/cdt_actions.py" "$APP_DIR/cdt_bot.py" "$APP_DIR/aliyun_rpc.py" "$APP_DIR/ddns.py" "$APP_DIR/notify_templates.py" "$APP_DIR/cdt_menu.py"
-    chmod 600 "$APP_DIR/web_panel.html"
+    chmod 600 "$APP_DIR/web_panel.html" "$APP_DIR/web_panel_cdt.html" "$APP_DIR/web_panel_cdt.css" "$APP_DIR/web_panel_cdt.js"
     chmod 700 "$APP_DIR"
     chmod 700 "$APP_DIR/logs"
     [ ! -f "$APP_DIR/config.json" ] || chmod 600 "$APP_DIR/config.json"
